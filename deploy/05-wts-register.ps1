@@ -69,6 +69,7 @@ if (-not (Test-Admin)) {
 $tasks = @(
     @{ Name = "VerCom\TrendHunter-Hourly"; Template = "VerCom-TrendHunter-Hourly.xml.template" }
     @{ Name = "VerCom\DailySnapshot";      Template = "VerCom-DailySnapshot-Daily.xml.template" }
+    @{ Name = "VerCom\MorningBrief";       Template = "VerCom-MorningBrief-Daily.xml.template" }
 )
 
 # =============================================================================

@@ -70,3 +70,6 @@ docs/dev-notes/*.json
 scripts/_tmp_*.py
 scripts/_tmp_*.txt
 scripts/_tmp_*.json
+
+# --- Local preview artifacts ---
+preview_*.html
