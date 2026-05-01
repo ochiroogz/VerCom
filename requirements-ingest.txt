@@ -1,0 +1,45 @@
+# =====================================================
+# VerCom — Video Knowledge Ingestion Pipeline
+#
+# Үндсэн runtime (requirements.txt)-ээс ТУСДАА суулгана.
+# Зорилго: Course видеог Whisper + Vision + Voyage embeddings-аар
+#          structured knowledge base болгох.
+#
+# Суулгах:
+#   pip install -r requirements-ingest.txt
+#   # FFmpeg байх ёстой — https://www.gyan.dev/ffmpeg/builds/
+# =====================================================
+
+# --- Download ---
+yt-dlp>=2024.10.7
+
+# --- Audio transcription ---
+faster-whisper>=1.0.3
+ctranslate2>=4.4.0
+
+# --- Video / scene extraction ---
+scenedetect[opencv]>=0.6.5
+opencv-python>=4.10.0
+Pillow>=10.4.0
+
+# --- Vision LLM ---
+anthropic>=0.40.0
+
+# --- Multimodal embeddings ---
+voyageai>=0.3.2
+
+# --- Vector store ---
+faiss-cpu>=1.9.0
+numpy>=1.26.0
+
+# --- Orchestration / utils ---
+tqdm>=4.66.0
+pydantic>=2.9.0
+pydantic-settings>=2.5.0
+loguru>=0.7.2
+python-dotenv>=1.0.1
+tenacity>=9.0.0
+
+# --- CLI ---
+typer>=0.12.5
+rich>=13.7.0

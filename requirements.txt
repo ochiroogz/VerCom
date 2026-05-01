@@ -1,0 +1,45 @@
+# =============================================================
+# VerCom MVP (Phase 1) — Trend Hunter + Ranking Monitor
+# =============================================================
+
+# --- Core ---
+python-dotenv>=1.0.1
+pydantic>=2.8.0
+
+# --- Database (MSSQL) ---
+pyodbc>=5.1.0
+
+# --- Browser Automation (Phase 1 stack) ---
+playwright>=1.50.0
+patchright>=0.0.6           # Undetected Playwright fork
+
+# --- Utility ---
+tenacity>=9.0.0             # Retry policy
+loguru>=0.7.2               # Structured logging
+
+# --- Email Alerts ---
+emails>=0.6
+
+# =============================================================
+# Phase 2+ (хойшлуулсан, дахин нэмнэ)
+# =============================================================
+# --- LLM Providers ---
+# anthropic>=0.40             # Claude Opus 4.7
+# google-generativeai>=0.8    # Gemini Vision/Pro/Flash
+# openai>=1.50                # GPT-5 (optional)
+
+# --- UI / Reporting ---
+# streamlit>=1.32
+# notion-client>=2.2
+
+# --- Image / Vision ---
+# pillow>=10.0
+# opencv-python>=4.10         # SIFT/ORB visual matching backup
+
+# --- Data Processing ---
+# pandas>=2.2                 # EzAdmin CSV import
+
+# --- Testing ---
+pytest>=8.0
+pytest-asyncio>=0.23
+# pytest-playwright>=0.5

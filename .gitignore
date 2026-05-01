@@ -1,0 +1,67 @@
+# =====================================================
+# VerCom .gitignore
+# =====================================================
+
+# --- Secrets (CRITICAL, never commit) ---
+.env
+.env.*
+!.env.example
+
+# --- Sensitive business documents ---
+# ⚠️ Contains: 신분증, 여권, 통장, 사업자등록증, 통신판매업신고증
+# NEVER commit — rotate всех if exposed.
+docs/business-doc/
+docs/private/
+
+# --- Python ---
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# --- Virtual envs ---
+.venv/
+venv/
+venv-*/
+env/
+
+# --- IDE ---
+.idea/
+.vscode/
+
+# --- Runtime artifacts ---
+logs/*.log
+logs/
+browser_data/
+data/
+data/backups/
+data/videos/
+data/whisper-models/
+
+# --- Local DBs ---
+*.sqlite
+*.db
+
+# --- OS ---
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# --- Python build ---
+build/
+dist/
+*.egg-info/
+
+# --- Video ingest artifacts (keep summaries, exclude raw media) ---
+docs/course-transcripts/*/video.mp4
+docs/course-transcripts/*/video_playable.mkv
+docs/course-transcripts/*/audio.mp3
+docs/course-transcripts/*/frames/
+docs/course-transcripts/_index/embeddings.jsonl
+docs/course-transcripts/_index/vector_store.faiss
+
+# --- Dev-notes scratch dumps (API discovery, response samples) ---
+docs/dev-notes/*.json
