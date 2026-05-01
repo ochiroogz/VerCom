@@ -117,7 +117,53 @@ CREATE INDEX IX_Snapshots_Category ON RankingSnapshots(Platform, Category, Snaps
 CREATE INDEX IX_Snapshots_Brand ON RankingSnapshots(BrandID, SnapshotAt DESC);
 
 -- =====================================================
--- 4. SystemLogs — Application logs
+-- 4a. SeasonalKeywords ⭐ NEW — Season-based keyword filter
+-- =====================================================
+-- Purpose: Зуны эхлэлийн үед "니트/후드/패딩" product-уудыг exclude хийж,
+--          "반팔/린넨/쿨" зэрэг summer-specific items-ыг highlight хийхэд зориулсан.
+CREATE TABLE SeasonalKeywords (
+    KeywordID         INT PRIMARY KEY IDENTITY(1,1),
+    Keyword           NVARCHAR(100) NOT NULL,
+    NormalizedKeyword NVARCHAR(100) NOT NULL,            -- lowercase + trim for matching
+    Season            NVARCHAR(20) NOT NULL,             -- 'Spring','Summer','Fall','Winter','All'
+    Polarity          NVARCHAR(10) NOT NULL,             -- 'Include' or 'Exclude'
+    Priority          INT NOT NULL DEFAULT 2,            -- 1=primary, 2=secondary, 3=hint
+    Category          NVARCHAR(50),                      -- 'Top','Bottom','Dress','Outer','Accessory','Material','Other'
+    Source            NVARCHAR(50) NOT NULL DEFAULT 'Manual',  -- 'Manual','NaverTrends','DataDerived'
+    Notes             NVARCHAR(500),
+    IsActive          BIT NOT NULL DEFAULT 1,
+    CreatedAt         DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+    UpdatedAt         DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+    CONSTRAINT UQ_SeasonalKeywords UNIQUE (NormalizedKeyword, Season, Polarity)
+);
+CREATE INDEX IX_SeasonalKeywords_Season ON SeasonalKeywords(Season, IsActive);
+CREATE INDEX IX_SeasonalKeywords_Polarity ON SeasonalKeywords(Polarity, Season, IsActive);
+GO
+
+-- =====================================================
+-- 4b. ProductSeasonalTags ⭐ NEW — Product-to-keyword match results
+-- =====================================================
+-- Denormalized for fast query; one row per (product × keyword) match.
+-- Upserted each time TrendHunter scans a product.
+CREATE TABLE ProductSeasonalTags (
+    TagID             BIGINT PRIMARY KEY IDENTITY(1,1),
+    ProductURL        NVARCHAR(500) NOT NULL,
+    ProductID         INT NULL,                          -- FK after Products insert
+    KeywordID         INT NOT NULL,
+    Season            NVARCHAR(20) NOT NULL,
+    Polarity          NVARCHAR(10) NOT NULL,
+    MatchedText       NVARCHAR(500),                     -- what substring matched
+    TaggedAt          DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+    CONSTRAINT FK_SeasonalTags_Keyword FOREIGN KEY (KeywordID) REFERENCES SeasonalKeywords(KeywordID),
+    CONSTRAINT UQ_SeasonalTags UNIQUE (ProductURL, KeywordID)
+);
+CREATE INDEX IX_SeasonalTags_ProductURL ON ProductSeasonalTags(ProductURL);
+CREATE INDEX IX_SeasonalTags_ProductID ON ProductSeasonalTags(ProductID);
+CREATE INDEX IX_SeasonalTags_Polarity ON ProductSeasonalTags(Season, Polarity);
+GO
+
+-- =====================================================
+-- 5. SystemLogs — Application logs
 -- =====================================================
 CREATE TABLE SystemLogs (
     LogID             BIGINT PRIMARY KEY IDENTITY(1,1),

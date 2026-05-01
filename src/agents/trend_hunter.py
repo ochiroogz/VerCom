@@ -24,6 +24,7 @@ from dotenv import load_dotenv
 from loguru import logger
 
 from src.db import RankingSnapshotInput, get_db
+from src.knowledge.seasonal import SeasonalFilter, SeasonalVerdict, get_current_season
 from src.tools.integrations import send_email
 from src.tools.platforms.ably_scraper import AblyProduct, AblyScraper
 from src.utils.logging import configure_logging
@@ -39,6 +40,12 @@ PLATFORM = "ably"
 
 BIG_MOVE_THRESHOLD = 10  # 24 цагт 10+ позиц өөрчлөгдвөл alert
 
+# Seasonal filter modes (ENV: SEASONAL_FILTER_MODE)
+SEASONAL_MODE_OFF = "off"               # no tagging, no filtering
+SEASONAL_MODE_TAG = "tag_only"          # tag all, persist, never skip
+SEASONAL_MODE_DROP = "skip_out_of_season"  # tag all, skip Products upsert for out-of-season
+_VALID_SEASONAL_MODES = {SEASONAL_MODE_OFF, SEASONAL_MODE_TAG, SEASONAL_MODE_DROP}
+
 # ---------------------------------------------------------------------------
 # Result DTOs
 # ---------------------------------------------------------------------------
@@ -48,6 +55,9 @@ class CategoryResult:
     products_scraped: int
     new_entrants: int
     big_moves: int
+    in_season: int = 0
+    out_of_season: int = 0
+    seasonal_skipped: int = 0  # upsert skipped due to SEASONAL_MODE_DROP
 
 
 @dataclass(slots=True)
@@ -58,6 +68,10 @@ class TrendScanResult:
     total_products: int = 0
     total_new_entrants: int = 0
     total_big_moves: int = 0
+    total_in_season: int = 0
+    total_out_of_season: int = 0
+    total_seasonal_skipped: int = 0
+    season: Optional[str] = None
     errors: list[str] = field(default_factory=list)
 
     @property
@@ -72,6 +86,13 @@ class TrendScanResult:
             f"  - {self.total_new_entrants} new entrants",
             f"  - {self.total_big_moves} big moves",
         ]
+        if self.season:
+            lines.append(
+                f"  - season={self.season}  "
+                f"in-season={self.total_in_season}  "
+                f"out-of-season={self.total_out_of_season}  "
+                f"skipped={self.total_seasonal_skipped}"
+            )
         if self.errors:
             lines.append(f"  - {len(self.errors)} errors:")
             for e in self.errors:
@@ -92,6 +113,8 @@ class TrendHunter:
         limit_per_category: int = 100,
         scraper: Optional[AblyScraper] = None,
         notify_new_entrants: bool = True,
+        seasonal_filter: Optional[SeasonalFilter] = None,
+        seasonal_mode: Optional[str] = None,
     ) -> None:
         self.categories = categories or self._categories_from_env()
         self.limit = limit_per_category
@@ -99,6 +122,30 @@ class TrendHunter:
         self._owns_scraper = scraper is None
         self.notify = notify_new_entrants
         self.db = get_db()
+
+        self.seasonal_mode = (
+            seasonal_mode
+            or os.getenv("SEASONAL_FILTER_MODE", SEASONAL_MODE_TAG)
+        ).lower()
+        if self.seasonal_mode not in _VALID_SEASONAL_MODES:
+            logger.warning(
+                "Unknown SEASONAL_FILTER_MODE={!r}. Falling back to {!r}.",
+                self.seasonal_mode, SEASONAL_MODE_TAG,
+            )
+            self.seasonal_mode = SEASONAL_MODE_TAG
+
+        if self.seasonal_mode == SEASONAL_MODE_OFF:
+            self._seasonal = None
+        else:
+            try:
+                self._seasonal = seasonal_filter or SeasonalFilter()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "SeasonalFilter initialisation failed ({}). Disabling seasonal tagging.",
+                    exc,
+                )
+                self._seasonal = None
+                self.seasonal_mode = SEASONAL_MODE_OFF
 
     @staticmethod
     def _categories_from_env() -> list[str]:
@@ -113,6 +160,7 @@ class TrendHunter:
         result = TrendScanResult(
             started_at=datetime.now(timezone.utc),
             finished_at=datetime.now(timezone.utc),
+            season=self._seasonal.season if self._seasonal else None,
         )
 
         if self._scraper is None:
@@ -126,6 +174,9 @@ class TrendHunter:
                 result.total_products += cat_result.products_scraped
                 result.total_new_entrants += cat_result.new_entrants
                 result.total_big_moves += cat_result.big_moves
+                result.total_in_season += cat_result.in_season
+                result.total_out_of_season += cat_result.out_of_season
+                result.total_seasonal_skipped += cat_result.seasonal_skipped
         except Exception as exc:  # noqa: BLE001
             logger.exception("TrendHunter run-д алдаа гарлаа.")
             result.errors.append(str(exc))
@@ -176,7 +227,27 @@ class TrendHunter:
             if prev is not None:
                 previous_by_url[p.url] = prev
 
-        # 2) Snapshots batch insert
+        # 2) Seasonal evaluate — snapshot-с өмнө (per-product verdict-ийг дараа ашиглана)
+        verdicts_by_url: dict[str, SeasonalVerdict] = {}
+        in_season = 0
+        out_of_season = 0
+        if self._seasonal is not None:
+            for p in products:
+                v = self._seasonal.evaluate(p.url, p.title or "")
+                verdicts_by_url[p.url] = v
+                if v.effective_polarity == "Include":
+                    in_season += 1
+                elif v.effective_polarity == "Exclude":
+                    out_of_season += 1
+                # Persist tags (all tags, include + exclude)
+                all_tags = v.include_tags + v.exclude_tags
+                if all_tags:
+                    try:
+                        self._seasonal.persist(p.url, None, all_tags)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.debug("Seasonal tag persist failed for {}: {}", p.url[:60], exc)
+
+        # 3) Snapshots batch insert (all products, regardless of season — history is valuable)
         snapshots = [
             RankingSnapshotInput(
                 platform=PLATFORM,
@@ -192,10 +263,27 @@ class TrendHunter:
         ]
         self.db.insert_snapshots_batch(snapshots)
 
-        # 3) Per-product upsert + new entrant / big move detection
+        # 4) Per-product upsert + new entrant / big move detection
         new_entrants = 0
         big_moves = 0
+        seasonal_skipped = 0
         for p in products:
+            verdict = verdicts_by_url.get(p.url)
+
+            # Seasonal drop decision — skip Products upsert if out-of-season
+            if (
+                self.seasonal_mode == SEASONAL_MODE_DROP
+                and verdict is not None
+                and verdict.effective_polarity == "Exclude"
+            ):
+                seasonal_skipped += 1
+                logger.debug(
+                    "[skip-season] rank={} {!r} excluded by: {}",
+                    p.rank, (p.title or "")[:40],
+                    [t.keyword for t in verdict.exclude_tags],
+                )
+                continue
+
             previous = previous_by_url.get(p.url)
             _pid, is_new = self.db.upsert_product_by_url(
                 source_url=p.url,
@@ -206,18 +294,20 @@ class TrendHunter:
             )
             if is_new:
                 new_entrants += 1
+                season_hint = (
+                    f" [season={verdict.effective_polarity}]"
+                    if verdict and verdict.effective_polarity else ""
+                )
                 logger.success(
-                    "🆕 NEW ENTRANT [{}] rank={} title={!r}",
-                    category, p.rank, p.title,
+                    "🆕 NEW ENTRANT [{}] rank={} title={!r}{}",
+                    category, p.rank, p.title, season_hint,
                 )
                 self.db.log(
                     "INFO",
-                    f"NEW ENTRANT cat={category} rank={p.rank} title={p.title!r}",
+                    f"NEW ENTRANT cat={category} rank={p.rank} title={p.title!r}{season_hint}",
                     source=SOURCE_NAME,
                 )
             elif previous and p.rank:
-                # `previous` нь batch insert-ээс өмнө capture хийсэн — бодит
-                # өмнөх snapshot. Тиймээс delta тооцох боломжтой.
                 delta = previous.position - p.rank  # эерэг бол up
                 if abs(delta) >= BIG_MOVE_THRESHOLD:
                     big_moves += 1
@@ -239,6 +329,9 @@ class TrendHunter:
             products_scraped=len(products),
             new_entrants=new_entrants,
             big_moves=big_moves,
+            in_season=in_season,
+            out_of_season=out_of_season,
+            seasonal_skipped=seasonal_skipped,
         )
 
 

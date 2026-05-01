@@ -26,6 +26,16 @@ from src.knowledge.brand_assets import (
     list_available_brands,
     validate_brand_assets,
 )
+from src.knowledge.seasonal import (
+    Keyword as SeasonalKeyword,
+    SeasonalFilter,
+    SeasonalTag,
+    SeasonalVerdict,
+    Season,
+    Polarity,
+    get_current_season,
+    normalize as seasonal_normalize,
+)
 
 __all__ = [
     "RuleEngine",
@@ -40,4 +50,12 @@ __all__ = [
     "get_brand_assets",
     "list_available_brands",
     "validate_brand_assets",
+    "SeasonalKeyword",
+    "SeasonalFilter",
+    "SeasonalTag",
+    "SeasonalVerdict",
+    "Season",
+    "Polarity",
+    "get_current_season",
+    "seasonal_normalize",
 ]

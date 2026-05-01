@@ -68,13 +68,16 @@ class _Prod:
 # ---------------------------------------------------------------------------
 # Test helpers
 # ---------------------------------------------------------------------------
-def _build_hunter(fake_db, fake_scraper, *, categories=None, limit=50):
+def _build_hunter(fake_db, fake_scraper, *, categories=None, limit=50,
+                  seasonal_mode=None, seasonal_filter=None):
     """Инстанциат TrendHunter — DB + scraper инжект."""
     hunter = th_module.TrendHunter(
         categories=categories or ["전체"],
         limit_per_category=limit,
         scraper=fake_scraper,
         notify_new_entrants=False,
+        seasonal_mode=seasonal_mode or "off",
+        seasonal_filter=seasonal_filter,
     )
     hunter.db = fake_db
     return hunter
