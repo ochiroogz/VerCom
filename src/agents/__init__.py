@@ -11,6 +11,7 @@ Phase 1.5 (course-driven rule layer):
 from .trend_hunter import TrendHunter, TrendScanResult
 from .ranking_monitor import RankingMonitor, RankingMoveAlert
 from .sourcing_filter import SourcingFilter, FilterResult
+from .naver_keyword_miner import NaverKeywordMiner, NaverKeywordRunResult
 
 __all__ = [
     "TrendHunter",
@@ -19,4 +20,6 @@ __all__ = [
     "RankingMoveAlert",
     "SourcingFilter",
     "FilterResult",
+    "NaverKeywordMiner",
+    "NaverKeywordRunResult",
 ]
