@@ -12,6 +12,11 @@ from .trend_hunter import TrendHunter, TrendScanResult
 from .ranking_monitor import RankingMonitor, RankingMoveAlert
 from .sourcing_filter import SourcingFilter, FilterResult
 from .naver_keyword_miner import NaverKeywordMiner, NaverKeywordRunResult
+from .ably_keyword_scout import (
+    AblyKeywordScout,
+    KeywordScoutResult,
+    ScoutResult,
+)
 
 __all__ = [
     "TrendHunter",
@@ -22,4 +27,7 @@ __all__ = [
     "FilterResult",
     "NaverKeywordMiner",
     "NaverKeywordRunResult",
+    "AblyKeywordScout",
+    "KeywordScoutResult",
+    "ScoutResult",
 ]

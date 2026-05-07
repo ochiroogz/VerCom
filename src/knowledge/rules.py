@@ -58,6 +58,21 @@ SINSANG_SALE_TAGS = ["세일", "SALE", "재고떨이", "특가"]
 
 
 # ---------------------------------------------------------------------------
+# Ably keyword search window (Course-derived white-space rule, 2026-05-02)
+# ---------------------------------------------------------------------------
+# `sourcing.ably.search_window` — Эхний 100 нь хэт өрсөлдөөнтэй, бидний орох
+# орон зай байхгүй. Rank 100-300 нь хангалттай эрэлттэй боловч white-space-тэй.
+ABLY_SEARCH_WINDOW = {
+    "rank_from": 100,           # Эхлэх raw rank (skip top)
+    "rank_to": 300,             # Дуусах raw rank
+    "detail_limit": 100,        # Window дотор detail click хийх дээд тоо
+    "final_top": 20,            # Эцсийн KeywordSearchResults-д хадгалах
+    "min_price": 8_000,         # Server-side URL filter (KRW)
+    "max_price": 108_000,       # Server-side URL filter (KRW)
+}
+
+
+# ---------------------------------------------------------------------------
 # Pricing progression table (Course §2)
 # ---------------------------------------------------------------------------
 PRICING_STEPS = [
@@ -179,6 +194,49 @@ class RuleEngine:
             if r.passed:
                 reasons.append(f"{r.rule_id}: {r.reason}")
         return (not reasons), reasons
+
+    @staticmethod
+    def ably_search_window(env_overrides: Optional[Dict[str, int]] = None
+                           ) -> Dict[str, int]:
+        """`sourcing.ably.search_window` — Ably keyword search-ийн window config.
+
+        Defaults are course-derived (rank 100-300 white-space). `.env`-ээс
+        override-лах боломжтой:
+            ABLY_SEARCH_RANK_FROM, ABLY_SEARCH_RANK_TO,
+            ABLY_SEARCH_DETAIL_LIMIT, ABLY_SEARCH_FINAL_TOP,
+            ABLY_SEARCH_MIN_PRICE,   ABLY_SEARCH_MAX_PRICE
+        """
+        import os
+        result = dict(ABLY_SEARCH_WINDOW)
+        env_map = {
+            "rank_from":    "ABLY_SEARCH_RANK_FROM",
+            "rank_to":      "ABLY_SEARCH_RANK_TO",
+            "detail_limit": "ABLY_SEARCH_DETAIL_LIMIT",
+            "final_top":    "ABLY_SEARCH_FINAL_TOP",
+            "min_price":    "ABLY_SEARCH_MIN_PRICE",
+            "max_price":    "ABLY_SEARCH_MAX_PRICE",
+        }
+        for key, env_name in env_map.items():
+            raw = os.getenv(env_name)
+            if raw is not None and raw.strip():
+                try:
+                    result[key] = int(raw)
+                except ValueError:
+                    pass  # ignore malformed env, keep default
+        if env_overrides:
+            result.update({k: v for k, v in env_overrides.items() if v is not None})
+        # Sanity guards
+        if result["rank_from"] >= result["rank_to"]:
+            raise ValueError(
+                f"ABLY_SEARCH_RANK_FROM ({result['rank_from']}) must be < "
+                f"ABLY_SEARCH_RANK_TO ({result['rank_to']})"
+            )
+        if result["min_price"] >= result["max_price"]:
+            raise ValueError(
+                f"ABLY_SEARCH_MIN_PRICE ({result['min_price']}) must be < "
+                f"ABLY_SEARCH_MAX_PRICE ({result['max_price']})"
+            )
+        return result
 
     # ---------------- PRICING (§2) --------------------------------------- #
     @staticmethod

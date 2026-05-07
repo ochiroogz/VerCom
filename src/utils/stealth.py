@@ -35,7 +35,24 @@ def build_stealth_context_kwargs(
 ) -> dict[str, Any]:
     """`browser.new_context()` ба `launch_persistent_context()`-д дамжуулах
     stealth-friendly kwargs үүсгэнэ.
+
+    **Patchright safety**: Patchright-ийн README-ийн дагуу `viewport`,
+    `is_mobile`, `has_touch`, `device_scale_factor` зэрэг fingerprint-аас
+    тэмдэгт болж болзошгүй параметрүүдийг patchright үед НЭ дамжуулна.
+    `no_viewport=True` нь Chrome-ыг бодит дэлгэцийн хэмжээгээр launch хийнэ.
     """
+    if use_patchright():
+        # Минимум зайлсхийх kwargs — patchright-д тэмдэг өгөхгүй
+        return {
+            "user_agent": user_agent or HUMAN_USER_AGENT,
+            "locale": locale,
+            "timezone_id": timezone_id,
+            "no_viewport": True,                # ← бодит виндоу size
+            "extra_http_headers": {
+                "Accept-Language": "ko-KR,ko;q=0.9,en;q=0.8",
+            },
+        }
+    # Стандарт Playwright (patchright OFF) тохиолдолд хуучин mobile emulation
     viewport = {"width": 412, "height": 915} if mobile else {"width": 1366, "height": 768}
     return {
         "user_agent": user_agent or HUMAN_USER_AGENT,
@@ -53,7 +70,15 @@ def build_stealth_context_kwargs(
 
 
 def chromium_launch_args() -> list[str]:
-    """Anti-detection-д тус нэмэх Chromium флагууд."""
+    """Chromium флагууд.
+
+    **Patchright safety**: Patchright нь өөрөө `--disable-blink-features=
+    AutomationControlled` зэрэг бүх stealth flag-уудыг тохируулдаг. Гадуурх
+    нэмэлт args нь patchright-ийг **детекцлэгдэх** боломжтой болгоно.
+    Тиймээс patchright үед хоосон list буцаана.
+    """
+    if use_patchright():
+        return []
     return [
         "--disable-blink-features=AutomationControlled",
         "--no-default-browser-check",
@@ -61,6 +86,19 @@ def chromium_launch_args() -> list[str]:
         "--disable-popup-blocking",
         "--disable-features=IsolateOrigins,site-per-process",
     ]
+
+
+def chromium_channel() -> str | None:
+    """Patchright-д бодит Chrome ашиглах.
+
+    `channel='chrome'` нь танай суулгасан Chrome-ыг (Chromium биш) launch
+    хийнэ. Cloudflare Turnstile-д хамгийн өндөр амжилт өгдөг.
+    `.env`-ийн `PLAYWRIGHT_CHANNEL` (default 'chrome' patchright үед)-аар
+    overlap.
+    """
+    if not use_patchright():
+        return None
+    return os.getenv("PLAYWRIGHT_CHANNEL", "chrome").strip() or None
 
 
 def random_human_delay_ms(min_ms: int = 800, max_ms: int = 2200) -> int:

@@ -8,6 +8,7 @@
     Үүсгэх tasks:
       - VerCom\TrendHunter-Hourly   (цаг тутам, 30 мин timeout)
       - VerCom\DailySnapshot        (00:05 өдөр бүр)
+      - VerCom\NaverKeywordScan     (2 долоо хоног тутам Даваа 02:30, 6h timeout)
 
     Admin эрхтэй run хэрэгтэй (schtasks /Create-д).
 
@@ -70,6 +71,7 @@ $tasks = @(
     @{ Name = "VerCom\TrendHunter-Hourly"; Template = "VerCom-TrendHunter-Hourly.xml.template" }
     @{ Name = "VerCom\DailySnapshot";      Template = "VerCom-DailySnapshot-Daily.xml.template" }
     @{ Name = "VerCom\MorningBrief";       Template = "VerCom-MorningBrief-Daily.xml.template" }
+    @{ Name = "VerCom\NaverKeywordScan";   Template = "VerCom-NaverKeywordScan-Daily.xml.template" }
 )
 
 # =============================================================================
@@ -147,11 +149,14 @@ Write-Host "Registered VerCom tasks:" -ForegroundColor Cyan
 schtasks /Query /TN "VerCom\TrendHunter-Hourly" /FO LIST 2>$null | Where-Object { $_ -match '(TaskName|Status|Next Run Time|Schedule):' } | ForEach-Object { Write-Host "  $_" }
 Write-Host ""
 schtasks /Query /TN "VerCom\DailySnapshot" /FO LIST 2>$null | Where-Object { $_ -match '(TaskName|Status|Next Run Time|Schedule):' } | ForEach-Object { Write-Host "  $_" }
+Write-Host ""
+schtasks /Query /TN "VerCom\NaverKeywordScan" /FO LIST 2>$null | Where-Object { $_ -match '(TaskName|Status|Next Run Time|Schedule):' } | ForEach-Object { Write-Host "  $_" }
 
 Write-Host ""
 Write-Host "Next:" -ForegroundColor Green
 Write-Host "  - Manually run once to verify:" -ForegroundColor White
 Write-Host "      schtasks /Run /TN 'VerCom\TrendHunter-Hourly'" -ForegroundColor White
+Write-Host "      schtasks /Run /TN 'VerCom\NaverKeywordScan'" -ForegroundColor White
 Write-Host "  - Check logs:  $InstallDir\logs\" -ForegroundColor White
 Write-Host "  - Check DB:    SELECT COUNT(*) FROM Products, RankingSnapshots" -ForegroundColor White
 Write-Host ""

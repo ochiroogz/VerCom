@@ -65,11 +65,17 @@ docs/course-transcripts/_index/vector_store.faiss
 
 # --- Dev-notes scratch dumps (API discovery, response samples) ---
 docs/dev-notes/*.json
+# --- Auto-generated keyword-miner reports ---
+docs/dev-notes/keyword-candidates-*.md
+docs/dev-notes/naver/
 
 # --- Throwaway scripts (validation/exploration that shouldn't commit) ---
 scripts/_tmp_*.py
 scripts/_tmp_*.txt
 scripts/_tmp_*.json
+
+# --- Local scratch / sandbox (one-off probes, never commit) ---
+scratch/
 
 # --- Local preview artifacts ---
 preview_*.html

@@ -5,6 +5,8 @@ from .db_manager import (
     ProductContentRow,
     RankingSnapshotRow,
     RankingSnapshotInput,
+    KeywordRow,
+    KeywordSearchResultInput,
 )
 
 __all__ = [
@@ -14,4 +16,6 @@ __all__ = [
     "ProductContentRow",
     "RankingSnapshotRow",
     "RankingSnapshotInput",
+    "KeywordRow",
+    "KeywordSearchResultInput",
 ]

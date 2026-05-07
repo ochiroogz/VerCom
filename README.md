@@ -46,43 +46,8 @@
 
 ## 📂 Folder Layout
 
-```
-VerCom/
-├── README.md                  ← (энэ файл)
-├── PRD.md                     ← Product requirements
-├── AGENTS.md                  ← Agent specs
-├── ARCHITECTURE.md            ← System architecture
-├── ENVIRONMENT.md             ← Setup guide
-├── DATABASE_SCHEMA.sql        ← MSSQL DDL
-├── requirements.txt
-├── .env.example
-│
-├── docs/business-knowledge/   ← BeoWolf course knowledge base
-│   ├── 00-OVERVIEW.md
-│   ├── 01-BUSINESS-MODEL.md
-│   └── ... (10 files)
-│
-├── logs/                      ← (auto) Daily rotated logs
-├── browser_data/              ← (auto) Playwright persistent profile
-│
-└── src/
-    ├── db/
-    │   └── db_manager.py      ← MSSQL CRUD (Products, RankingSnapshots, Logs)
-    ├── tools/
-    │   ├── platforms/
-    │   │   └── ably_scraper.py    ← Patchright-based Ably scraper
-    │   └── integrations/
-    │       └── email_sender.py    ← SMTP alerts
-    ├── agents/
-    │   ├── trend_hunter.py        ← Hourly trend agent
-    │   └── ranking_monitor.py     ← Daily velocity agent
-    ├── tasks/
-    │   ├── hourly_trend_scan.py        ← Win Scheduler entry-point
-    │   └── daily_ranking_snapshot.py   ← Win Scheduler entry-point
-    └── utils/
-        ├── logging.py         ← loguru config
-        └── stealth.py         ← Patchright + Korean locale helpers
-```
+Дэлгэрэнгүй folder tree + module-ын тайлбар: [ARCHITECTURE.md §2](./ARCHITECTURE.md#2-folder-structure).
+Кодын газрын зураг (хаана юу байгаа) — [CLAUDE.md §Code map](./CLAUDE.md).
 
 ---
 

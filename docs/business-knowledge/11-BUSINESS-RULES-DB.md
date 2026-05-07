@@ -38,6 +38,10 @@
 | `sourcing.cost_ratio` | `market_price >= 70,000` | `target_cost <= 30,000` | W1 |
 | `sourcing.season_match` | `season(product) == current_season(+/- 1 month)` | `CANDIDATE` | W1 |
 | `sourcing.color_request_minimum` | Color customization request | `require minimum_qty at 사입 stage` | W5 |
+| `sourcing.ably.search_window` | Ably keyword search → analyze rank `100-300` (skip top 100) | `CANDIDATE` (white-space сонголт) | 2026-05-02 |
+| `sourcing.ably.price_window` | Default URL filter `min_price=8000`, `max_price=108000` | server-side filter | 2026-05-02 |
+
+> **`sourcing.ably.search_window` reasoning**: Эхний 100 нь хэт өрсөлдөөнтэй, шинээр ороход бидний эзлэх орон зай байхгүй. Rank 100-300 нь хангалттай эрэлттэй боловч **white-space-тэй** (top sellers ноёрхоогүй). Course-аас өвөрмөц derive хийсэн стратеги. Code-д: [src/knowledge/rules.py](../../src/knowledge/rules.py) `ABLY_SEARCH_WINDOW` + `RuleEngine.ably_search_window()` (`.env`-ээс override).
 
 ---
 

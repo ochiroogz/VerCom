@@ -90,6 +90,42 @@ class RankingSnapshotInput:
     raw_data: Optional[str] = None
 
 
+@dataclass(slots=True)
+class KeywordRow:
+    """`Keywords` хүснэгтийн нэг мөрийг төлөөлөх DTO."""
+
+    keyword_id: int
+    brand_id: Optional[int]
+    term: str
+    normalized_term: str
+    source: str
+    is_active: bool
+    last_scan_at: Optional[datetime]
+
+
+@dataclass(slots=True)
+class KeywordSearchResultInput:
+    """Шинээр `KeywordSearchResults`-д бичих өгөгдөл."""
+
+    keyword_id: int
+    rank: int
+    product_url: str
+    score: float
+    brand_id: Optional[int] = None
+    platform: str = "ably"
+    search_rank_original: Optional[int] = None
+    search_rank_in_window: Optional[int] = None
+    product_sno: Optional[int] = None
+    product_name: Optional[str] = None
+    price: Optional[int] = None
+    discount_rate: Optional[int] = None
+    likes: Optional[int] = None
+    buying_now: Optional[int] = None
+    review_count: Optional[int] = None
+    view_count: Optional[int] = None
+    raw_signals: Optional[str] = None     # JSON string
+
+
 # ---------------------------------------------------------------------------
 # Connection / Manager
 # ---------------------------------------------------------------------------
@@ -143,14 +179,6 @@ class DBManager:
             if self._conn is None:
                 logger.debug("MSSQL холболт нээж байна...")
                 self._conn = pyodbc.connect(self.connection_string, autocommit=False)
-                # MSSQL кодчилолын тохиргоо:
-                #  - VARCHAR (SQL_CHAR)   → Windows Korean = cp949 (EUC-KR)
-                #  - NVARCHAR (SQL_WCHAR) → UTF-16LE (байгалийн)
-                # fast_executemany-тэй батально нийцтэй байхын тулд NVARCHAR-д
-                # UTF-16LE encoding-г тусад нь SQL_WCHAR ctype-оор тохируулна.
-                self._conn.setdecoding(pyodbc.SQL_CHAR, encoding="cp949")
-                self._conn.setdecoding(pyodbc.SQL_WCHAR, encoding="utf-16le")
-                self._conn.setencoding(encoding="utf-16le")
                 logger.info("MSSQL-д амжилттай холбогдлоо.")
             return self._conn
 
@@ -562,6 +590,155 @@ class DBManager:
             cur.execute(sql, (product_id, original_title, ai_title, ai_desc, keywords))
             row = cur.fetchone()
             return int(row[0])
+
+    # ================================================================== #
+    # Keywords
+    # ================================================================== #
+    @staticmethod
+    def _normalize_term(term: str) -> str:
+        return (term or "").strip().lower()
+
+    def upsert_keyword(
+        self,
+        *,
+        term: str,
+        brand_id: Optional[int] = None,
+        source: str = "manual",
+        is_active: bool = True,
+    ) -> tuple[int, bool]:
+        """Түлхүүр үг нэмэх / шинэчлэх (idempotent).
+
+        Returns:
+            (keyword_id, is_new)
+        """
+        normalized = self._normalize_term(term)
+        if not normalized:
+            raise ValueError("term cannot be empty")
+        existing = self.fetch_one(
+            """
+            SELECT KeywordID FROM Keywords
+             WHERE NormalizedTerm = ?
+               AND ((BrandID IS NULL AND ? IS NULL) OR BrandID = ?)
+            """,
+            (normalized, brand_id, brand_id),
+        )
+        if existing:
+            kid = int(existing[0])
+            self.execute(
+                """
+                UPDATE Keywords
+                   SET Term      = ?,
+                       Source    = COALESCE(?, Source),
+                       IsActive  = ?,
+                       UpdatedAt = SYSUTCDATETIME()
+                 WHERE KeywordID = ?
+                """,
+                (term, source, 1 if is_active else 0, kid),
+            )
+            return kid, False
+        sql = """
+            INSERT INTO Keywords (BrandID, Term, NormalizedTerm, Source, IsActive)
+            OUTPUT INSERTED.KeywordID
+            VALUES (?, ?, ?, ?, ?);
+        """
+        with self.cursor() as cur:
+            cur.execute(sql, (brand_id, term, normalized, source, 1 if is_active else 0))
+            row = cur.fetchone()
+            return int(row[0]), True
+
+    def list_active_keywords(
+        self,
+        *,
+        brand_id: Optional[int] = None,
+        limit: Optional[int] = None,
+    ) -> list[KeywordRow]:
+        """Идэвхтэй түлхүүр үгийн жагсаалт."""
+        where = ["IsActive = 1"]
+        params: list[Any] = []
+        if brand_id is not None:
+            where.append("(BrandID = ? OR BrandID IS NULL)")
+            params.append(brand_id)
+        sql = "SELECT "
+        if limit:
+            sql += "TOP (?) "
+            params = [limit, *params]
+        sql += (
+            "KeywordID, BrandID, Term, NormalizedTerm, Source, IsActive, LastScanAt "
+            "FROM Keywords WHERE " + " AND ".join(where)
+            + " ORDER BY LastScanAt ASC, KeywordID ASC"
+        )
+        rows = self.fetch_all(sql, params)
+        return [
+            KeywordRow(
+                keyword_id=int(r.KeywordID),
+                brand_id=int(r.BrandID) if r.BrandID is not None else None,
+                term=r.Term,
+                normalized_term=r.NormalizedTerm,
+                source=r.Source,
+                is_active=bool(r.IsActive),
+                last_scan_at=r.LastScanAt,
+            )
+            for r in rows
+        ]
+
+    def mark_keyword_scanned(self, keyword_id: int) -> None:
+        self.execute(
+            "UPDATE Keywords SET LastScanAt = SYSUTCDATETIME(), "
+            "UpdatedAt = SYSUTCDATETIME() WHERE KeywordID = ?",
+            (keyword_id,),
+        )
+
+    # ================================================================== #
+    # KeywordSearchResults
+    # ================================================================== #
+    def insert_keyword_results_batch(
+        self, results: Sequence[KeywordSearchResultInput]
+    ) -> int:
+        """Top-N барааг batch insert хийнэ. Нэгэн scan-д нэг л дуудна."""
+        if not results:
+            return 0
+        sql = """
+            INSERT INTO KeywordSearchResults
+                (KeywordID, BrandID, Platform, Rank,
+                 SearchRankOriginal, SearchRankInWindow,
+                 ProductURL, ProductSno, ProductName, Price, DiscountRate,
+                 Likes, BuyingNow, ReviewCount, ViewCount,
+                 Score, RawSignals)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+        """
+        params = [
+            (
+                r.keyword_id, r.brand_id, r.platform, r.rank,
+                r.search_rank_original, r.search_rank_in_window,
+                r.product_url, r.product_sno, r.product_name, r.price, r.discount_rate,
+                r.likes, r.buying_now, r.review_count, r.view_count,
+                r.score, r.raw_signals,
+            )
+            for r in results
+        ]
+        with self.cursor() as cur:
+            cur.fast_executemany = True
+            cur.executemany(sql, params)
+        return len(results)
+
+    def latest_keyword_results(
+        self, keyword_id: int, *, top_n: int = 20
+    ) -> list[dict]:
+        """Сүүлийн scan-ийн top-N (rank ascending)."""
+        rows = self.query_dict(
+            """
+            SELECT TOP (?) *
+              FROM KeywordSearchResults
+             WHERE KeywordID = ?
+               AND ScanAt = (
+                   SELECT MAX(ScanAt) FROM KeywordSearchResults
+                    WHERE KeywordID = ?
+               )
+             ORDER BY Rank ASC
+            """,
+            (top_n, keyword_id, keyword_id),
+        )
+        return rows
 
     # ================================================================== #
     # SystemLogs

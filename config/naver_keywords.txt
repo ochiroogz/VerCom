@@ -1,0 +1,8 @@
+# Naver keyword miner batch list.
+# One keyword per line. Lines starting with # are ignored.
+#
+# Start with a small, high-intent set. Add more after 1-2 stable daily runs.
+반팔티
+여름 원피스
+린넨 팬츠
+크롭 티셔츠

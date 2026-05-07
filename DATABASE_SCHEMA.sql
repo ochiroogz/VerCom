@@ -163,6 +163,64 @@ CREATE INDEX IX_SeasonalTags_Polarity ON ProductSeasonalTags(Season, Polarity);
 GO
 
 -- =====================================================
+-- 4c. Keywords ⭐ NEW — Search-keyword registry (Ably + future platforms)
+-- =====================================================
+-- Purpose: AblyKeywordScout (Phase 1) нь эдгээр түлхүүр үг бүрээр Ably search
+--          хийж rank 100-300 window-аас top 20 product-ыг олдог.
+-- Source:  Initial seed-ийг `config/naver_keywords.txt`-аас.
+--          Ирээдүйд datalab.naver.com-аас auto-refresh (Phase 2).
+CREATE TABLE Keywords (
+    KeywordID         INT PRIMARY KEY IDENTITY(1,1),
+    BrandID           INT NULL,                          -- NULL = global, set = brand-scoped
+    Term              NVARCHAR(100) NOT NULL,
+    NormalizedTerm    NVARCHAR(100) NOT NULL,            -- lowercase + trim, used for dedupe
+    Source            NVARCHAR(30) NOT NULL DEFAULT 'manual',  -- 'manual','datalab','derived'
+    IsActive          BIT NOT NULL DEFAULT 1,
+    LastScanAt        DATETIME2 NULL,                    -- Last successful scout run
+    Notes             NVARCHAR(500),
+    CreatedAt         DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+    UpdatedAt         DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+    CONSTRAINT UQ_Keywords UNIQUE (BrandID, NormalizedTerm),
+    CONSTRAINT FK_Keywords_Brand FOREIGN KEY (BrandID) REFERENCES Brands(BrandID)
+);
+CREATE INDEX IX_Keywords_Active ON Keywords(IsActive, BrandID);
+CREATE INDEX IX_Keywords_LastScan ON Keywords(LastScanAt, IsActive);
+GO
+
+-- =====================================================
+-- 4d. KeywordSearchResults ⭐ NEW — Per-scan top-N output (history)
+-- =====================================================
+-- One row per (keyword × product × scan). History accumulates so trend lift
+-- (rank delta, score delta) can be computed in Phase 2.
+CREATE TABLE KeywordSearchResults (
+    ResultID          BIGINT PRIMARY KEY IDENTITY(1,1),
+    ScanAt            DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+    KeywordID         INT NOT NULL,
+    BrandID           INT NULL,                          -- denormalized for filter speed
+    Platform          NVARCHAR(50) NOT NULL DEFAULT 'ably',
+    Rank              INT NOT NULL,                      -- 1..N (final, score-sorted)
+    SearchRankOriginal INT NULL,                         -- Position in raw POPULAR-sorted feed
+    SearchRankInWindow INT NULL,                         -- Position within rank-from..rank-to slice
+    ProductURL        NVARCHAR(500) NOT NULL,
+    ProductSno        BIGINT NULL,                       -- Ably product sno
+    ProductName       NVARCHAR(500),
+    Price             INT,
+    DiscountRate      INT NULL,
+    Likes             INT NULL,
+    BuyingNow         INT NULL,                          -- 구매중 (currently buying)
+    ReviewCount       INT NULL,                          -- 리뷰 — Ably weak signal, multi-platform reuse
+    ViewCount         INT NULL,                          -- Reserved (not present on Ably)
+    Score             FLOAT NOT NULL,
+    RawSignals        NVARCHAR(MAX),                     -- JSON: full signal + score breakdown
+    CONSTRAINT FK_KSR_Keyword FOREIGN KEY (KeywordID) REFERENCES Keywords(KeywordID),
+    CONSTRAINT FK_KSR_Brand   FOREIGN KEY (BrandID)   REFERENCES Brands(BrandID)
+);
+CREATE INDEX IX_KSR_Keyword_Time ON KeywordSearchResults(KeywordID, ScanAt DESC);
+CREATE INDEX IX_KSR_Product_Time ON KeywordSearchResults(ProductURL, ScanAt DESC);
+CREATE INDEX IX_KSR_Brand_Time   ON KeywordSearchResults(BrandID, ScanAt DESC);
+GO
+
+-- =====================================================
 -- 5. SystemLogs — Application logs
 -- =====================================================
 CREATE TABLE SystemLogs (
