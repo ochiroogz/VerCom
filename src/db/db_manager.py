@@ -104,6 +104,66 @@ class KeywordRow:
 
 
 @dataclass(slots=True)
+class ProductDecisionInput:
+    """Шинээр `ProductDecisions`-д бичих өгөгдөл (нэг pricing decision)."""
+
+    product_url: str
+    decision: str                                  # Lift | Hold | FloorPrice | InvestigateUpsell | Skip
+    platform: str = "ably"
+    source: str = "PriceAdvisor"
+    brand_id: Optional[int] = None
+    product_sno: Optional[int] = None
+    product_name: Optional[str] = None
+    market_sno: Optional[int] = None
+    market_name: Optional[str] = None
+    keyword_id: Optional[int] = None
+    scout_result_id: Optional[int] = None
+    scan_at: Optional[datetime] = None
+    retail_price: Optional[int] = None
+    discount_rate: Optional[int] = None
+    estimated_cost: Optional[int] = None
+    cost_ratio: Optional[float] = None
+    recommended_price: Optional[int] = None
+    target_margin_pct: Optional[float] = None
+    margin_pct: Optional[float] = None
+    current_multiplier: Optional[float] = None
+    suggested_multiplier: Optional[float] = None
+    decision_reason: Optional[str] = None
+    rule_id: Optional[str] = None
+    severity: Optional[str] = None
+    velocity_proxy_daily: Optional[float] = None
+    raw_payload: Optional[str] = None              # JSON string
+
+
+@dataclass(slots=True)
+class WeeklyWinnerInput:
+    """`WeeklyWinners`-д бичих өгөгдөл (нэг ScoutResult-ийн gate row)."""
+
+    product_url: str
+    gate_decision: str                             # 'PASS' | 'REJECT'
+    platform: str = "ably"
+    source: str = "KnowledgeGate"
+    brand_id: Optional[int] = None
+    keyword_id: Optional[int] = None
+    scout_result_id: Optional[int] = None
+    scan_at: Optional[datetime] = None
+    product_sno: Optional[int] = None
+    product_name: Optional[str] = None
+    market_sno: Optional[int] = None
+    market_name: Optional[str] = None
+    retail_price: Optional[int] = None
+    discount_rate: Optional[int] = None
+    estimated_cost: Optional[int] = None
+    estimated_margin_pct: Optional[float] = None
+    keyword_median_price: Optional[int] = None
+    season: Optional[str] = None
+    primary_failed_rule: Optional[str] = None
+    failed_rules: Optional[str] = None             # JSON string
+    passed_rules: Optional[str] = None             # JSON string
+    raw_payload: Optional[str] = None              # JSON string
+
+
+@dataclass(slots=True)
 class KeywordSearchResultInput:
     """Шинээр `KeywordSearchResults`-д бичих өгөгдөл."""
 
@@ -792,6 +852,305 @@ class DBManager:
             (top_n, keyword_id, keyword_id),
         )
         return rows
+
+    # ================================================================== #
+    # ProductDecisions (PriceAdvisor)
+    # ================================================================== #
+    def insert_product_decisions_batch(
+        self, decisions: Sequence[ProductDecisionInput]
+    ) -> int:
+        """Pricing decision-уудыг batch insert хийнэ.
+
+        `UQ_PD_ScoutResult_Source` filtered unique-аас болж нэг scan дээр
+        давхардсан `ScoutResultID + Source` хослолыг DB өөрөө reject хийнэ.
+        Тиймээс агентаа re-run хийхдээ `dry_run`-аар орвол safer.
+        """
+        if not decisions:
+            return 0
+        sql = """
+            INSERT INTO ProductDecisions
+                (BrandID, Platform, Source,
+                 ProductSno, ProductURL, ProductName, MarketSno, MarketName,
+                 KeywordID, ScoutResultID, ScanAt,
+                 RetailPrice, DiscountRate, EstimatedCost, CostRatio,
+                 RecommendedPrice, TargetMarginPct, MarginPct,
+                 CurrentMultiplier, SuggestedMultiplier,
+                 Decision, DecisionReason, RuleID, Severity,
+                 VelocityProxyDaily, RawPayload)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+        """
+        params = [
+            (
+                d.brand_id, d.platform, d.source,
+                d.product_sno, d.product_url, d.product_name, d.market_sno, d.market_name,
+                d.keyword_id, d.scout_result_id, d.scan_at,
+                d.retail_price, d.discount_rate, d.estimated_cost, d.cost_ratio,
+                d.recommended_price, d.target_margin_pct, d.margin_pct,
+                d.current_multiplier, d.suggested_multiplier,
+                d.decision, d.decision_reason, d.rule_id, d.severity,
+                d.velocity_proxy_daily, d.raw_payload,
+            )
+            for d in decisions
+        ]
+        with self.cursor() as cur:
+            cur.fast_executemany = True
+            cur.executemany(sql, params)
+        return len(decisions)
+
+    def latest_keyword_top_n(
+        self,
+        *,
+        keyword_id: Optional[int] = None,
+        brand_id: Optional[int] = None,
+        platform: str = "ably",
+        top_n: int = 20,
+    ) -> list[dict]:
+        """Сүүлийн scan per-keyword-н top-N мөрийг буцаана.
+
+        `keyword_id` зааваагүй бол brand-ийн бүх идэвхтэй keyword-ыг
+        дамжуулна. Per-keyword top-N (бүх KeywordID-д бие даасан limit)-г
+        `ROW_NUMBER() OVER (PARTITION ...)`-аар хэрэгжүүлсэн.
+        """
+        where = ["k.IsActive = 1", "ksr.Platform = ?"]
+        params: list[Any] = [platform]
+        if keyword_id is not None:
+            where.append("k.KeywordID = ?")
+            params.append(keyword_id)
+        if brand_id is not None:
+            where.append("(k.BrandID = ? OR k.BrandID IS NULL)")
+            params.append(brand_id)
+        params.append(int(top_n))
+        sql = f"""
+            WITH LatestScan AS (
+                SELECT KeywordID, MAX(ScanAt) AS LastScanAt
+                  FROM KeywordSearchResults
+                 GROUP BY KeywordID
+            ),
+            Filtered AS (
+                SELECT ksr.*,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY ksr.KeywordID
+                           ORDER BY ksr.Rank ASC
+                       ) AS rn_in_kw
+                  FROM KeywordSearchResults ksr
+                  JOIN Keywords k     ON k.KeywordID = ksr.KeywordID
+                  JOIN LatestScan ls  ON ls.KeywordID = ksr.KeywordID
+                                     AND ls.LastScanAt = ksr.ScanAt
+                 WHERE {" AND ".join(where)}
+            )
+            SELECT *
+              FROM Filtered
+             WHERE rn_in_kw <= ?
+             ORDER BY KeywordID, Rank ASC
+        """
+        return self.query_dict(sql, params)
+
+    # ================================================================== #
+    # WeeklyWinners (KnowledgeGate, Phase 2A.0)
+    # ================================================================== #
+    def insert_weekly_winners_batch(
+        self, winners: Sequence[WeeklyWinnerInput]
+    ) -> int:
+        """Gate row (PASS + REJECT)-уудыг batch insert хийнэ.
+
+        `UQ_WW_ScoutResult_Source` filtered unique-аас болж нэг scan дээр
+        давхардсан `ScoutResultID + Source` хослолыг DB өөрөө reject хийнэ.
+        Re-run-аас өмнө `latest_winner_scout_ids()`-аар pre-check хийгээрэй.
+        """
+        if not winners:
+            return 0
+        sql = """
+            INSERT INTO WeeklyWinners
+                (BrandID, Platform, Source,
+                 KeywordID, ScoutResultID, ScanAt,
+                 ProductSno, ProductURL, ProductName, MarketSno, MarketName,
+                 RetailPrice, DiscountRate, EstimatedCost, EstimatedMarginPct,
+                 KeywordMedianPrice, Season,
+                 GateDecision, PrimaryFailedRule, FailedRules, PassedRules,
+                 RawPayload)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+        """
+        params = [
+            (
+                w.brand_id, w.platform, w.source,
+                w.keyword_id, w.scout_result_id, w.scan_at,
+                w.product_sno, w.product_url, w.product_name,
+                w.market_sno, w.market_name,
+                w.retail_price, w.discount_rate, w.estimated_cost,
+                w.estimated_margin_pct, w.keyword_median_price, w.season,
+                w.gate_decision, w.primary_failed_rule,
+                w.failed_rules, w.passed_rules, w.raw_payload,
+            )
+            for w in winners
+        ]
+        with self.cursor() as cur:
+            cur.fast_executemany = True
+            cur.executemany(sql, params)
+        return len(winners)
+
+    def latest_winner_scout_ids(
+        self,
+        scout_ids: Sequence[int],
+        *,
+        source: str = "KnowledgeGate",
+    ) -> set[int]:
+        """`WeeklyWinners`-д аль хэдийн scored ScoutResultID set-г буцаана.
+
+        Idempotency pre-check. Empty-хэн set дамжуулсан бол шууд `set()`.
+        """
+        ids = sorted({int(i) for i in scout_ids if i is not None})
+        if not ids:
+            return set()
+        existing: set[int] = set()
+        chunk_size = 500
+        for i in range(0, len(ids), chunk_size):
+            chunk = ids[i : i + chunk_size]
+            placeholders = ",".join("?" for _ in chunk)
+            sql = (
+                f"SELECT ScoutResultID FROM WeeklyWinners "
+                f"WHERE Source = ? AND ScoutResultID IN ({placeholders})"
+            )
+            try:
+                rows = self.fetch_all(sql, [source, *chunk])
+                existing.update(int(r[0]) for r in rows if r[0] is not None)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("WeeklyWinners idempotency check failed: {}", exc)
+                return set()
+        return existing
+
+    def keyword_price_medians(
+        self,
+        keyword_ids: Sequence[int],
+        *,
+        platform: str = "ably",
+    ) -> dict[int, int]:
+        """Per-keyword median Price буцаана (latest scan only).
+
+        MSSQL-д `PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY ...) OVER (...)`
+        -ыг ашиглана. Empty result бол хоосон dict.
+        """
+        ids = sorted({int(k) for k in keyword_ids if k is not None})
+        if not ids:
+            return {}
+        out: dict[int, int] = {}
+        chunk_size = 200
+        for i in range(0, len(ids), chunk_size):
+            chunk = ids[i : i + chunk_size]
+            placeholders = ",".join("?" for _ in chunk)
+            sql = f"""
+                WITH LatestScan AS (
+                    SELECT KeywordID, MAX(ScanAt) AS LastScanAt
+                      FROM KeywordSearchResults
+                     WHERE Platform = ?
+                       AND KeywordID IN ({placeholders})
+                     GROUP BY KeywordID
+                ),
+                LatestRows AS (
+                    SELECT ksr.KeywordID, ksr.Price
+                      FROM KeywordSearchResults ksr
+                      JOIN LatestScan ls
+                        ON ls.KeywordID = ksr.KeywordID
+                       AND ls.LastScanAt = ksr.ScanAt
+                     WHERE ksr.Platform = ?
+                       AND ksr.Price IS NOT NULL
+                       AND ksr.Price > 0
+                )
+                SELECT DISTINCT KeywordID,
+                       PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY Price)
+                           OVER (PARTITION BY KeywordID) AS Median
+                  FROM LatestRows
+            """
+            try:
+                rows = self.fetch_all(sql, [platform, *chunk, platform])
+                for r in rows:
+                    if r[1] is None:
+                        continue
+                    out[int(r[0])] = int(round(float(r[1])))
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("keyword_price_medians chunk failed: {}", exc)
+        return out
+
+    def latest_price_decisions_by_scout(
+        self,
+        scout_ids: Sequence[int],
+        *,
+        source: str = "PriceAdvisor",
+    ) -> dict[int, dict]:
+        """Given ScoutResultIDs, fetch the latest matching ProductDecisions row.
+
+        KnowledgeGate-д PriceAdvisor-ийн pre-computed decision-ыг (rule_id,
+        decision, recommended_price, margin_pct)-аар join хийхэд хэрэглэнэ.
+        Хүснэгт байхгүй бол хоосон буцаана (silent).
+        """
+        ids = sorted({int(i) for i in scout_ids if i is not None})
+        if not ids:
+            return {}
+        result: dict[int, dict] = {}
+        chunk_size = 500
+        for i in range(0, len(ids), chunk_size):
+            chunk = ids[i : i + chunk_size]
+            placeholders = ",".join("?" for _ in chunk)
+            sql = f"""
+                SELECT ScoutResultID, Decision, RuleID, Severity,
+                       RecommendedPrice, MarginPct, EstimatedCost,
+                       CurrentMultiplier, SuggestedMultiplier, DecisionReason
+                  FROM ProductDecisions
+                 WHERE Source = ?
+                   AND ScoutResultID IN ({placeholders})
+            """
+            try:
+                rows = self.fetch_all(sql, [source, *chunk])
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("latest_price_decisions_by_scout failed: {}", exc)
+                return result
+            for r in rows:
+                if r[0] is None:
+                    continue
+                result[int(r[0])] = {
+                    "decision": r[1],
+                    "rule_id": r[2],
+                    "severity": r[3],
+                    "recommended_price": int(r[4]) if r[4] is not None else None,
+                    "margin_pct": float(r[5]) if r[5] is not None else None,
+                    "estimated_cost": int(r[6]) if r[6] is not None else None,
+                    "current_multiplier": float(r[7]) if r[7] is not None else None,
+                    "suggested_multiplier": float(r[8]) if r[8] is not None else None,
+                    "reason": r[9],
+                }
+        return result
+
+    def velocity_proxy_for(
+        self, product_sno: int, *, lookback_hours: int = 168
+    ) -> Optional[float]:
+        """`vw_ProductTrend`-аас daily SellGrowth proxy буцаана.
+
+        Хэрэв view байхгүй (migration хараахан apply хийгдээгүй) эсвэл
+        ProductMetricsHistory-д хангалттай data байхгүй бол `None`.
+        """
+        try:
+            row = self.fetch_one(
+                """
+                SELECT TOP 1
+                       SellGrowth,
+                       TrackedMinutes
+                  FROM vw_ProductTrend
+                 WHERE ProductSno = ?
+                   AND TrackedMinutes > 0
+                   AND DATEDIFF(HOUR, FirstSeenAt, SYSUTCDATETIME()) <= ?
+                """,
+                (product_sno, lookback_hours),
+            )
+        except Exception:  # noqa: BLE001
+            logger.debug("velocity_proxy_for: vw_ProductTrend not queryable")
+            return None
+        if row is None:
+            return None
+        sell_growth = row[0]
+        tracked_minutes = row[1] or 0
+        if not sell_growth or tracked_minutes <= 0:
+            return None
+        # Convert per-minute growth → per-day approximation.
+        return float(sell_growth) * (1440.0 / float(tracked_minutes))
 
     # ================================================================== #
     # SystemLogs

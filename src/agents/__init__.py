@@ -17,6 +17,8 @@ from .ably_keyword_scout import (
     KeywordScoutResult,
     ScoutResult,
 )
+from .price_advisor import PriceAdvisor, PriceAdvisorResult
+from .knowledge_gate import KnowledgeGate, KnowledgeGateResult, GateVerdict
 
 __all__ = [
     "TrendHunter",
@@ -30,4 +32,9 @@ __all__ = [
     "AblyKeywordScout",
     "KeywordScoutResult",
     "ScoutResult",
+    "PriceAdvisor",
+    "PriceAdvisorResult",
+    "KnowledgeGate",
+    "KnowledgeGateResult",
+    "GateVerdict",
 ]

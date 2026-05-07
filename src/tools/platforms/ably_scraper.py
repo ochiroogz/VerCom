@@ -265,6 +265,48 @@ class AblyScraper:
         self._pw = None
         logger.info("Playwright хаагдлаа.")
 
+    # ------------------------------------------------------------------ #
+    # Pre-warm (scheduler-friendly cookie revalidation)
+    # ------------------------------------------------------------------ #
+    def pre_warm(self, *, dwell_seconds: float = 4.0) -> bool:
+        """Persistent profile-ийг "warm up" хийнэ — Cloudflare-д аль хэдийн
+        нэг удаа шалгагдсан session мэт харагдуулна.
+
+        m.a-bly.com home-д ҥ нэг navigated болж домен cookie-уудыг refresh
+        хийнэ. Энэ нь шинэхэн scheduler boot-ийн дараа эхний `scrape_search`
+        дуудлага Turnstile challenge тулгахаас сэргийлэхэд тус болно.
+
+        Returns:
+            True — page амжилттай ачаалагдсан (challenge таагдаагүй).
+            False — навигация fail / cloudflare маркер илрэв.
+        """
+        if self._page is None:
+            self.start()
+        page = self._page
+        assert page is not None
+        try:
+            page.goto(self.HOME_URL_DEFAULT, wait_until="domcontentloaded",
+                      timeout=30_000)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("pre_warm goto failed: {}", exc)
+            return False
+        time.sleep(max(0.5, dwell_seconds))
+        # Heuristic challenge check
+        try:
+            html = page.content()
+        except Exception:  # noqa: BLE001
+            html = ""
+        from src.utils.scout_health import looks_like_cloudflare_block
+        if looks_like_cloudflare_block(html):
+            logger.warning(
+                "pre_warm: Cloudflare challenge detected on home page — "
+                "scout will likely fail until manual unlock."
+            )
+            return False
+        logger.debug("pre_warm OK ({}s dwell, profile={})",
+                     dwell_seconds, user_data_dir())
+        return True
+
     def __enter__(self) -> "AblyScraper":
         self.start()
         return self

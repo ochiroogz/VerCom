@@ -68,10 +68,13 @@ if (-not (Test-Admin)) {
 }
 
 $tasks = @(
-    @{ Name = "VerCom\TrendHunter-Hourly"; Template = "VerCom-TrendHunter-Hourly.xml.template" }
-    @{ Name = "VerCom\DailySnapshot";      Template = "VerCom-DailySnapshot-Daily.xml.template" }
-    @{ Name = "VerCom\MorningBrief";       Template = "VerCom-MorningBrief-Daily.xml.template" }
-    @{ Name = "VerCom\NaverKeywordScan";   Template = "VerCom-NaverKeywordScan-Daily.xml.template" }
+    @{ Name = "VerCom\TrendHunter-Hourly";        Template = "VerCom-TrendHunter-Hourly.xml.template" }
+    @{ Name = "VerCom\DailySnapshot";             Template = "VerCom-DailySnapshot-Daily.xml.template" }
+    @{ Name = "VerCom\MorningBrief";              Template = "VerCom-MorningBrief-Daily.xml.template" }
+    @{ Name = "VerCom\NaverKeywordScan";          Template = "VerCom-NaverKeywordScan-Daily.xml.template" }
+    # Phase 1 (active): keyword scout every 4h + price advisor daily 08:15
+    @{ Name = "VerCom\AblyKeywordScout-Every4h";  Template = "VerCom-AblyKeywordScout-Hourly.xml.template" }
+    @{ Name = "VerCom\PriceAdvisor-Daily";        Template = "VerCom-PriceAdvisor-Daily.xml.template" }
 )
 
 # =============================================================================
@@ -146,17 +149,24 @@ foreach ($t in $tasks) {
 Write-Stage "Verification"
 
 Write-Host "Registered VerCom tasks:" -ForegroundColor Cyan
-schtasks /Query /TN "VerCom\TrendHunter-Hourly" /FO LIST 2>$null | Where-Object { $_ -match '(TaskName|Status|Next Run Time|Schedule):' } | ForEach-Object { Write-Host "  $_" }
-Write-Host ""
-schtasks /Query /TN "VerCom\DailySnapshot" /FO LIST 2>$null | Where-Object { $_ -match '(TaskName|Status|Next Run Time|Schedule):' } | ForEach-Object { Write-Host "  $_" }
-Write-Host ""
-schtasks /Query /TN "VerCom\NaverKeywordScan" /FO LIST 2>$null | Where-Object { $_ -match '(TaskName|Status|Next Run Time|Schedule):' } | ForEach-Object { Write-Host "  $_" }
+foreach ($t in $tasks) {
+    schtasks /Query /TN $t.Name /FO LIST 2>$null | Where-Object { $_ -match '(TaskName|Status|Next Run Time|Schedule):' } | ForEach-Object { Write-Host "  $_" }
+    Write-Host ""
+}
 
 Write-Host ""
 Write-Host "Next:" -ForegroundColor Green
-Write-Host "  - Manually run once to verify:" -ForegroundColor White
-Write-Host "      schtasks /Run /TN 'VerCom\TrendHunter-Hourly'" -ForegroundColor White
-Write-Host "      schtasks /Run /TN 'VerCom\NaverKeywordScan'" -ForegroundColor White
+Write-Host "  - Manually run once to verify (no Cloudflare block expected):" -ForegroundColor White
+Write-Host "      schtasks /Run /TN 'VerCom\AblyKeywordScout-Every4h'" -ForegroundColor White
+Write-Host "      schtasks /Run /TN 'VerCom\PriceAdvisor-Daily'" -ForegroundColor White
+Write-Host "      schtasks /Run /TN 'VerCom\MorningBrief'" -ForegroundColor White
 Write-Host "  - Check logs:  $InstallDir\logs\" -ForegroundColor White
-Write-Host "  - Check DB:    SELECT COUNT(*) FROM Products, RankingSnapshots" -ForegroundColor White
+Write-Host "  - Check DB:    SELECT COUNT(*) FROM KeywordSearchResults, ProductDecisions" -ForegroundColor White
+Write-Host ""
+Write-Host "If AblyKeywordScout fails with 'cloudflare_blocked':" -ForegroundColor Yellow
+Write-Host "  1. RDP to the server and run interactive unlock:" -ForegroundColor White
+Write-Host "       cd $InstallDir" -ForegroundColor White
+Write-Host "       .\venv\Scripts\python.exe -m src.tasks.ably_unlock" -ForegroundColor White
+Write-Host "  2. Solve the Turnstile, press Enter to save cookies" -ForegroundColor White
+Write-Host "  3. Cooldown auto-expires after ABLY_BLOCK_COOLDOWN_HOURS (default 6h)" -ForegroundColor White
 Write-Host ""

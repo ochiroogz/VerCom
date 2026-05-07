@@ -25,11 +25,11 @@ def main() -> int:
     logger.info("DAILY MORNING BRIEF — start")
     logger.info("=" * 60)
 
+    db = get_db()
     try:
-        db = get_db()
-        db.ensure_schema()
+        db.fetch_one("SELECT 1")
     except Exception as exc:  # noqa: BLE001
-        logger.exception("DB холболт эсвэл schema алдаа: {}", exc)
+        logger.exception("DB холболт амжилтгүй: {}", exc)
         return 2
 
     try:

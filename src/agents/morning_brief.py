@@ -82,6 +82,35 @@ class SystemHealth:
 
 
 @dataclass(slots=True)
+class TrendMover:
+    """Per-product trend signal сорсан KeywordSearchResults-аас (vw_ProductTrend)."""
+    product_sno: int
+    product_name: str
+    product_url: str
+    market_name: Optional[str]
+    likes_growth: int
+    sell_growth: int
+    review_growth: int
+    price_delta: int
+    latest_likes: Optional[int]
+    latest_sell_count: Optional[int]
+    latest_price: Optional[int]
+    observations: int
+    tracked_minutes: int
+
+
+@dataclass(slots=True)
+class KeywordEntrant:
+    """Сүүлийн window-д шинээр scan хийгдсэн keyword (DB-аас first-scan)."""
+    keyword_id: int
+    term: str
+    brand_id: Optional[int]
+    source: str
+    first_scan_at: datetime
+    top_results: int          # тухайн scan-аас бичигдсэн KeywordSearchResults тоо
+
+
+@dataclass(slots=True)
 class BriefReport:
     generated_at: datetime
     window_hours: int
@@ -89,16 +118,29 @@ class BriefReport:
     big_moves: list[BigMove] = field(default_factory=list)
     seasonal: Optional[SeasonalBreakdown] = None
     health: Optional[SystemHealth] = None
+    # Path B (2026-05-07): KeywordSearchResults-аас гарсан trend signals
+    top_rising: list[TrendMover] = field(default_factory=list)
+    top_sinking: list[TrendMover] = field(default_factory=list)
+    new_keyword_entrants: list[KeywordEntrant] = field(default_factory=list)
 
     @property
     def has_content(self) -> bool:
-        return bool(self.new_entrants or self.big_moves)
+        return bool(
+            self.new_entrants or self.big_moves
+            or self.top_rising or self.top_sinking or self.new_keyword_entrants
+        )
 
     def summary_line(self) -> str:
         parts = [
             f"{len(self.new_entrants)} new",
             f"{len(self.big_moves)} movers",
         ]
+        if self.top_rising or self.top_sinking:
+            parts.append(
+                f"{len(self.top_rising)}\u2191 / {len(self.top_sinking)}\u2193 trend"
+            )
+        if self.new_keyword_entrants:
+            parts.append(f"{len(self.new_keyword_entrants)} new kw")
         if self.seasonal:
             parts.append(
                 f"{self.seasonal.include_count} in-season / "
@@ -139,6 +181,9 @@ class MorningBrief:
             big_moves=self._fetch_big_moves(),
             seasonal=self._fetch_seasonal_breakdown(),
             health=self._fetch_system_health(),
+            top_rising=self._fetch_trend_movers(direction="rising"),
+            top_sinking=self._fetch_trend_movers(direction="sinking"),
+            new_keyword_entrants=self._fetch_new_keyword_entrants(),
         )
         return report
 
@@ -178,13 +223,19 @@ class MorningBrief:
 
     def _subject(self, report: BriefReport) -> str:
         date_str = report.generated_at.strftime("%Y-%m-%d")
-        inseason_hint = ""
-        if report.seasonal:
-            inseason_hint = f" · {report.seasonal.include_count} in-season"
+        trend_hint = ""
+        if report.top_rising or report.top_sinking:
+            trend_hint = (
+                f" · {len(report.top_rising)}\u2191/{len(report.top_sinking)}\u2193"
+            )
+        kw_hint = (
+            f" · {len(report.new_keyword_entrants)} new kw"
+            if report.new_keyword_entrants else ""
+        )
         return (
             f"[VerCom] {date_str} · "
             f"{len(report.new_entrants)} new · "
-            f"{len(report.big_moves)} moves{inseason_hint}"
+            f"{len(report.big_moves)} moves{trend_hint}{kw_hint}"
         )
 
     # ------------------------------------------------------------------ #
@@ -299,7 +350,13 @@ class MorningBrief:
         ]
 
     def _fetch_seasonal_breakdown(self) -> Optional[SeasonalBreakdown]:
-        """Window дотор scan хийгдсэн бүх product-г in/out/neutral-аар хуваана."""
+        """Window дотор scan хийгдсэн бүх product-г in/out/neutral-аар хуваана.
+
+        Note: SQL Server "Cannot perform an aggregate function on an
+        expression containing an aggregate or a subquery"-аас зайлсхийхийн
+        тулд per-row classification-ийг тусдаа CTE-д projection хийж
+        дараа нь aggregation хийнэ.
+        """
         try:
             rows = self.db.query_dict(
                 f"""
@@ -308,28 +365,27 @@ class MorningBrief:
                       FROM RankingSnapshots rs
                      WHERE rs.SnapshotAt >= DATEADD(HOUR, -{int(self.window_hours)}, SYSUTCDATETIME())
                        AND rs.Platform = 'ably'
+                ),
+                classified AS (
+                    SELECT s.ProductURL,
+                           CASE WHEN EXISTS (
+                               SELECT 1 FROM ProductSeasonalTags pst
+                                WHERE pst.ProductURL = s.ProductURL
+                                  AND pst.Polarity = 'Include'
+                           ) THEN 1 ELSE 0 END AS HasInc,
+                           CASE WHEN EXISTS (
+                               SELECT 1 FROM ProductSeasonalTags pst
+                                WHERE pst.ProductURL = s.ProductURL
+                                  AND pst.Polarity = 'Exclude'
+                           ) THEN 1 ELSE 0 END AS HasExc
+                      FROM scanned s
                 )
                 SELECT
-                  SUM(CASE WHEN EXISTS (
-                      SELECT 1 FROM ProductSeasonalTags pst
-                       WHERE pst.ProductURL = s.ProductURL AND pst.Polarity='Include'
-                  ) AND NOT EXISTS (
-                      SELECT 1 FROM ProductSeasonalTags pst
-                       WHERE pst.ProductURL = s.ProductURL AND pst.Polarity='Exclude'
-                  ) THEN 1 ELSE 0 END) AS IncCount,
-                  SUM(CASE WHEN EXISTS (
-                      SELECT 1 FROM ProductSeasonalTags pst
-                       WHERE pst.ProductURL = s.ProductURL AND pst.Polarity='Exclude'
-                  ) AND NOT EXISTS (
-                      SELECT 1 FROM ProductSeasonalTags pst
-                       WHERE pst.ProductURL = s.ProductURL AND pst.Polarity='Include'
-                  ) THEN 1 ELSE 0 END) AS ExcCount,
-                  SUM(CASE WHEN NOT EXISTS (
-                      SELECT 1 FROM ProductSeasonalTags pst
-                       WHERE pst.ProductURL = s.ProductURL
-                  ) THEN 1 ELSE 0 END) AS Neutral,
+                  SUM(CASE WHEN HasInc = 1 AND HasExc = 0 THEN 1 ELSE 0 END) AS IncCount,
+                  SUM(CASE WHEN HasExc = 1 AND HasInc = 0 THEN 1 ELSE 0 END) AS ExcCount,
+                  SUM(CASE WHEN HasInc = 0 AND HasExc = 0 THEN 1 ELSE 0 END) AS Neutral,
                   COUNT(*) AS Total
-                  FROM scanned s
+                  FROM classified
                 """
             )
             if not rows:
@@ -403,6 +459,133 @@ class MorningBrief:
             hourly_success_rate=success_rate,
         )
 
+    # ------------------------------------------------------------------ #
+    # Path B (2026-05-07): KeywordSearchResults trend signals
+    # ------------------------------------------------------------------ #
+    def _fetch_trend_movers(
+        self, *, direction: str = "rising",
+    ) -> list[TrendMover]:
+        """`vw_ProductTrend`-ээс top-N мөвмент бүтээгдэхүүн.
+
+        direction:
+          * 'rising'  → LikesGrowth + SellGrowth desc (top movers up)
+          * 'sinking' → LikesGrowth + SellGrowth asc, мөн PriceDelta asc
+                       (likes уналт + үнэ unaльт хоёрыг дохио гэж үзнэ)
+
+        Зөвхөн `Observations >= 2` (хамгийн багадаа 2 scan track хийгдсэн)
+        бүтээгдэхүүнүүдийг харах — нэг л snapshot байгаа бараа trend гэж
+        үзэхгүй.
+        """
+        if direction not in ("rising", "sinking"):
+            return []
+        try:
+            order_by = (
+                "(LikesGrowth + SellGrowth + ReviewGrowth) DESC, LikesGrowth DESC"
+                if direction == "rising"
+                else "(LikesGrowth + SellGrowth + ReviewGrowth) ASC, PriceDelta ASC"
+            )
+            rows = self.db.query_dict(
+                f"""
+                SELECT TOP {int(self.top_n)}
+                       ProductSno, ProductName, ProductURL, MarketName, BrandID,
+                       LikesGrowth, SellGrowth, ReviewGrowth, PriceDelta,
+                       LatestLikes, LatestSellCount, LatestPrice,
+                       Observations, TrackedMinutes,
+                       FirstSeenAt, LastSeenAt
+                  FROM vw_ProductTrend
+                 WHERE Observations >= 2
+                   AND LastSeenAt >= DATEADD(HOUR, -{int(self.window_hours)}, SYSUTCDATETIME())
+                 ORDER BY {order_by}
+                """
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(
+                "Trend movers query failed (vw_ProductTrend may be missing): {}",
+                exc,
+            )
+            return []
+        out: list[TrendMover] = []
+        for r in rows:
+            # Sinking-ийн дотор aль хэдийн бүгд 0 өсөлттэй row-уудыг
+            # филтэрдээгүй — энэ filter Python-д энд хийе (зөвхөн real
+            # signal — өөрчлөгдөөгүй row-ууд "sinking" биш).
+            growth_sum = (
+                int(r.get("LikesGrowth") or 0)
+                + int(r.get("SellGrowth") or 0)
+                + int(r.get("ReviewGrowth") or 0)
+            )
+            price_delta = int(r.get("PriceDelta") or 0)
+            if direction == "sinking" and growth_sum == 0 and price_delta == 0:
+                continue
+            out.append(TrendMover(
+                product_sno=int(r["ProductSno"]),
+                product_name=(r.get("ProductName") or "")[:120],
+                product_url=r.get("ProductURL") or "",
+                market_name=r.get("MarketName"),
+                likes_growth=int(r.get("LikesGrowth") or 0),
+                sell_growth=int(r.get("SellGrowth") or 0),
+                review_growth=int(r.get("ReviewGrowth") or 0),
+                price_delta=price_delta,
+                latest_likes=_as_int(r.get("LatestLikes")),
+                latest_sell_count=_as_int(r.get("LatestSellCount")),
+                latest_price=_as_int(r.get("LatestPrice")),
+                observations=int(r.get("Observations") or 0),
+                tracked_minutes=int(r.get("TrackedMinutes") or 0),
+            ))
+        return out
+
+    def _fetch_new_keyword_entrants(self) -> list[KeywordEntrant]:
+        """Сүүлийн window-д ANX-н scan хийгдсэн keyword-ууд.
+
+        `LastScanAt` (Keywords)-аас + window дотор бичигдсэн KSR row тоо.
+        Зорилго — морнинг brief-д "өнөөдөр шинэ keyword scout-д орсон"
+        товч заа жагсаалт харуулах.
+        """
+        try:
+            rows = self.db.query_dict(
+                f"""
+                WITH KwScans AS (
+                    SELECT k.KeywordID, k.Term, k.BrandID, k.Source,
+                           MIN(ksr.ScanAt) AS FirstScanInWindow,
+                           COUNT(*)        AS RowsInWindow
+                      FROM Keywords k
+                      JOIN KeywordSearchResults ksr ON ksr.KeywordID = k.KeywordID
+                     WHERE k.IsActive = 1
+                       AND ksr.ScanAt >= DATEADD(HOUR, -{int(self.window_hours)}, SYSUTCDATETIME())
+                     GROUP BY k.KeywordID, k.Term, k.BrandID, k.Source
+                ),
+                FirstEver AS (
+                    SELECT KeywordID, MIN(ScanAt) AS FirstEverAt
+                      FROM KeywordSearchResults
+                     GROUP BY KeywordID
+                )
+                SELECT TOP {int(self.top_n)} kw.KeywordID, kw.Term, kw.BrandID,
+                       kw.Source, kw.FirstScanInWindow, kw.RowsInWindow,
+                       fe.FirstEverAt
+                  FROM KwScans kw
+                  LEFT JOIN FirstEver fe ON fe.KeywordID = kw.KeywordID
+                 WHERE fe.FirstEverAt >= DATEADD(HOUR, -{int(self.window_hours)}, SYSUTCDATETIME())
+                 ORDER BY kw.FirstScanInWindow DESC
+                """
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(
+                "New keyword entrants query failed (Keywords/KSR missing?): {}",
+                exc,
+            )
+            return []
+        return [
+            KeywordEntrant(
+                keyword_id=int(r["KeywordID"]),
+                term=r.get("Term") or "",
+                brand_id=_as_int(r.get("BrandID")),
+                source=r.get("Source") or "manual",
+                first_scan_at=r["FirstScanInWindow"],
+                top_results=int(r.get("RowsInWindow") or 0),
+            )
+            for r in rows
+        ]
+
     def _verdict_for(self, product_url: str) -> Optional[str]:
         try:
             rows = self.db.query_dict(
@@ -462,6 +645,8 @@ def render_html(report: BriefReport) -> str:
         health_card=_render_health_card(report.health),
         new_entrants=_render_new_entrants(report.new_entrants),
         big_moves=_render_big_moves(report.big_moves),
+        trend_movers=_render_trend_movers(report.top_rising, report.top_sinking),
+        new_keywords=_render_new_keyword_entrants(report.new_keyword_entrants),
     )
 
 
@@ -504,6 +689,32 @@ def render_plaintext(report: BriefReport) -> str:
                 f"  {direction} {m.previous_rank:<3} -> {m.current_rank:<3} "
                 f"({m.delta:+d}) [{badge}] {(m.product_name or '')[:60]}"
             )
+    if report.top_rising:
+        lines.append("")
+        lines.append(f"=== TOP RISING ({len(report.top_rising)}) ===")
+        for m in report.top_rising:
+            lines.append(
+                f"  ▲ likes+{m.likes_growth} sell+{m.sell_growth} "
+                f"rev+{m.review_growth}  {_fmt_price(m.latest_price)}  "
+                f"[obs={m.observations}]  {(m.product_name or '')[:60]}"
+            )
+    if report.top_sinking:
+        lines.append("")
+        lines.append(f"=== TOP SINKING ({len(report.top_sinking)}) ===")
+        for m in report.top_sinking:
+            lines.append(
+                f"  ▼ likes{m.likes_growth:+d} sell{m.sell_growth:+d} "
+                f"price{m.price_delta:+d}  {_fmt_price(m.latest_price)}  "
+                f"[obs={m.observations}]  {(m.product_name or '')[:60]}"
+            )
+    if report.new_keyword_entrants:
+        lines.append("")
+        lines.append(f"=== NEW KEYWORDS ({len(report.new_keyword_entrants)}) ===")
+        for k in report.new_keyword_entrants:
+            lines.append(
+                f"  + #{k.keyword_id:<4} '{k.term}'  source={k.source}  "
+                f"results={k.top_results}  first_scan={k.first_scan_at:%Y-%m-%d %H:%M}"
+            )
     return "\n".join(lines)
 
 
@@ -536,6 +747,10 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
 
 {big_moves}
 
+{trend_movers}
+
+{new_keywords}
+
 <div style="text-align:center;color:#aaa;font-size:11px;padding:14px 0 0;border-top:1px solid #eee;margin-top:14px;">
   VerCom automation · sent by MorningBrief agent
 </div>
@@ -547,8 +762,10 @@ def _render_summary_card(report: BriefReport) -> str:
         '<div style="display:flex;gap:12px;margin-bottom:16px;flex-wrap:wrap;">'
         f'{_metric_box("New entrants", len(report.new_entrants), "#4c6ef5")}'
         f'{_metric_box("Big moves", len(report.big_moves), "#f76707")}'
+        f'{_metric_box("Top rising", len(report.top_rising), "#37b24d")}'
+        f'{_metric_box("Top sinking", len(report.top_sinking), "#fa5252")}'
+        f'{_metric_box("New keywords", len(report.new_keyword_entrants), "#7048e8")}'
         f'{_metric_box("In-season", report.seasonal.include_count if report.seasonal else "-", "#37b24d")}'
-        f'{_metric_box("Out-of-season", report.seasonal.exclude_count if report.seasonal else "-", "#868e96")}'
         '</div>'
     )
 
@@ -670,6 +887,78 @@ def _render_big_moves(moves: list[BigMove]) -> str:
     )
 
 
+def _render_trend_movers(
+    rising: list[TrendMover], sinking: list[TrendMover],
+) -> str:
+    """KeywordSearchResults-аас гарсан trend signals (Path B)."""
+    if not rising and not sinking:
+        return ""
+    blocks: list[str] = []
+    if rising:
+        blocks.append(_trend_table("📊 Top rising · " + str(len(rising)),
+                                   rising, "#37b24d"))
+    if sinking:
+        blocks.append(_trend_table("📉 Top sinking · " + str(len(sinking)),
+                                   sinking, "#fa5252"))
+    return (
+        '<div style="margin-bottom:18px;">'
+        + "".join(blocks)
+        + '</div>'
+    )
+
+
+def _trend_table(title: str, movers: list[TrendMover], color: str) -> str:
+    rows = []
+    for m in movers:
+        deltas = (
+            f"likes <b style='color:{color};'>{m.likes_growth:+d}</b> · "
+            f"sell <b style='color:{color};'>{m.sell_growth:+d}</b> · "
+            f"rev {m.review_growth:+d} · price {m.price_delta:+d}"
+        )
+        meta = f"obs={m.observations} · {m.tracked_minutes}min tracked"
+        market = _esc(m.market_name or "—")
+        rows.append(
+            '<tr>'
+            f'<td style="padding:8px 6px;">'
+            f'<div style="font-size:13px;line-height:1.35;">{_esc(m.product_name)[:90]}</div>'
+            f'<div style="font-size:11px;color:#666;margin-top:2px;">{deltas}</div>'
+            f'<div style="font-size:10px;color:#888;margin-top:2px;">{market} · {meta} · '
+            f'<a href="{_esc(m.product_url)}" style="color:#495057;">open</a></div>'
+            f'</td>'
+            f'<td style="padding:8px 6px;text-align:right;white-space:nowrap;color:#495057;font-size:12px;">'
+            f'{_fmt_price(m.latest_price)}</td>'
+            '</tr>'
+        )
+    return (
+        f'<h3 style="font-size:14px;color:#333;margin:14px 0 8px;">{title}</h3>'
+        '<table style="width:100%;border-collapse:collapse;border:1px solid #eee;border-radius:6px;overflow:hidden;margin-bottom:10px;">'
+        + "".join(rows) +
+        '</table>'
+    )
+
+
+def _render_new_keyword_entrants(entrants: list[KeywordEntrant]) -> str:
+    if not entrants:
+        return ""
+    rows = []
+    for k in entrants:
+        rows.append(
+            '<tr>'
+            f'<td style="padding:6px 8px;font-size:13px;color:#4c6ef5;font-weight:600;">'
+            f'#{k.keyword_id} {_esc(k.term)}</td>'
+            f'<td style="padding:6px 8px;text-align:right;font-size:11px;color:#888;">'
+            f'{k.source} · {k.top_results} results · {k.first_scan_at:%m-%d %H:%M}</td>'
+            '</tr>'
+        )
+    return (
+        '<div style="margin-bottom:18px;">'
+        f'<h3 style="font-size:15px;color:#333;margin:0 0 10px;">🆕 New keyword entrants · {len(entrants)}</h3>'
+        '<table style="width:100%;border-collapse:collapse;border:1px solid #eee;border-radius:6px;overflow:hidden;">'
+        + "".join(rows) +
+        '</table></div>'
+    )
+
+
 def _seasonal_badge_html(verdict: Optional[str], keywords: list[str]) -> str:
     if not verdict:
         return '<span style="color:#adb5bd;">—</span>'
@@ -710,7 +999,14 @@ def _as_int(v) -> Optional[int]:
 # ---------------------------------------------------------------------------
 if __name__ == "__main__":  # pragma: no cover
     import argparse
+    import sys
     from src.utils.logging import configure_logging
+
+    # Windows cp949 console crashes on ₩ / Korean / emoji in product names.
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[attr-defined]
+    except Exception:  # noqa: BLE001
+        pass
 
     configure_logging()
 

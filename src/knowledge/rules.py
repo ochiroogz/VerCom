@@ -88,6 +88,16 @@ PRICING_STEPS = [
 MIN_SELLING_PRICE_LOW_COST = 24_800   # 원가 ≤ 10,000 → min 24,800
 LOW_COST_THRESHOLD = 10_000
 
+# `sourcing.cost_ratio` doc rule: market_price >= 70,000 → target_cost <= 30,000.
+# i.e. retail-аас cost-ийн харьцаа >= 2.33x. Course-аас derive хийсэн default.
+SOURCING_RETAIL_THRESHOLD = 70_000
+SOURCING_COST_LIMIT = 30_000
+
+# `pricing.market_deviation` doc rule: price > market_avg × 1.5 → WARN.
+# KnowledgeGate-д энэ нь WARN биш REJECT болгоно (1-5 winner-ийг strict
+# хадгалах шаардлагатай тул false positive нь pivot loop-ийн input).
+MARKET_DEVIATION_RATIO = 1.5
+
 
 # ---------------------------------------------------------------------------
 # Tag trigger thresholds (Course §7)
@@ -194,6 +204,135 @@ class RuleEngine:
             if r.passed:
                 reasons.append(f"{r.rule_id}: {r.reason}")
         return (not reasons), reasons
+
+    # ------- KnowledgeGate strict gates (Phase 2A.0) -------------------- #
+    @staticmethod
+    def cost_ratio_gate(
+        retail: float,
+        cost: float,
+        *,
+        retail_threshold: int = SOURCING_RETAIL_THRESHOLD,
+        cost_limit: int = SOURCING_COST_LIMIT,
+    ) -> RuleResult:
+        """`sourcing.cost_ratio` — Course rule: retail >= 70k бол cost <= 30k.
+
+        70k гадуур барааны хувьд cost нь 30k-аас доош байх ёстой
+        (margin guard). Энэ threshold доош retail-тэй бараа дээр rule
+        идэвхгүй (passed=False гэдэг нь "rule did not fire", REJECT биш).
+        """
+        try:
+            retail_f = float(retail or 0)
+            cost_f = float(cost or 0)
+        except (TypeError, ValueError):
+            return RuleResult("sourcing.cost_ratio", False, "invalid input")
+        if retail_f <= 0 or cost_f <= 0:
+            return RuleResult("sourcing.cost_ratio", False, "missing pricing inputs")
+        if retail_f < retail_threshold:
+            return RuleResult(
+                "sourcing.cost_ratio", False,
+                f"retail {retail_f:,.0f} < threshold {retail_threshold:,} → rule N/A",
+                {"retail": retail_f, "cost": cost_f},
+            )
+        if cost_f > cost_limit:
+            ratio = retail_f / cost_f if cost_f > 0 else None
+            return RuleResult(
+                "sourcing.cost_ratio", True,
+                f"retail {retail_f:,.0f} ≥ {retail_threshold:,} but cost "
+                f"{cost_f:,.0f} > {cost_limit:,} (ratio {ratio:.2f}x < target)",
+                {"retail": retail_f, "cost": cost_f, "ratio": ratio,
+                 "cost_limit": cost_limit},
+            )
+        return RuleResult(
+            "sourcing.cost_ratio", False,
+            f"cost {cost_f:,.0f} ≤ limit {cost_limit:,} (within target)",
+            {"retail": retail_f, "cost": cost_f},
+        )
+
+    @staticmethod
+    def market_deviation_gate(
+        price: float,
+        keyword_median: Optional[float],
+        *,
+        ratio: float = MARKET_DEVIATION_RATIO,
+    ) -> RuleResult:
+        """`pricing.market_deviation` — price > median × 1.5 бол REJECT.
+
+        Median байхгүй (нэг л sample) бол rule N/A (passed=False). Median
+        нь KnowledgeGate-аас keyword-level pre-aggregation-аар ирнэ.
+        """
+        if keyword_median is None or keyword_median <= 0:
+            return RuleResult(
+                "pricing.market_deviation", False, "no keyword median context"
+            )
+        try:
+            price_f = float(price or 0)
+            median_f = float(keyword_median)
+        except (TypeError, ValueError):
+            return RuleResult("pricing.market_deviation", False, "invalid input")
+        if price_f <= 0:
+            return RuleResult(
+                "pricing.market_deviation", False, "missing price"
+            )
+        threshold = median_f * ratio
+        if price_f > threshold:
+            return RuleResult(
+                "pricing.market_deviation", True,
+                f"price {price_f:,.0f} > median {median_f:,.0f} × {ratio} "
+                f"= {threshold:,.0f} → outlier",
+                {"price": price_f, "median": median_f, "threshold": threshold},
+            )
+        return RuleResult(
+            "pricing.market_deviation", False,
+            f"price {price_f:,.0f} within {ratio}× median {median_f:,.0f}",
+            {"price": price_f, "median": median_f},
+        )
+
+    @staticmethod
+    def season_gate(
+        product_text: str,
+        season: Optional[str] = None,
+    ) -> RuleResult:
+        """`sourcing.season_match` — out-of-season хувцас бол REJECT.
+
+        `seasonal.SeasonalFilter`-ийг wrap хийнэ. Effective polarity нь
+        'Exclude' бол REJECT (passed=True). 'Include' эсвэл no match бол
+        N/A (passed=False — i.e. rule did not fire). Ambiguous case-д
+        SeasonalVerdict-ийн safety-first rule-аар Exclude хүлээн авна.
+        """
+        text = (product_text or "").strip()
+        if not text:
+            return RuleResult("sourcing.season_match", False, "no product text")
+        try:
+            from src.knowledge.seasonal import SeasonalFilter, get_current_season
+        except Exception as exc:  # noqa: BLE001
+            return RuleResult(
+                "sourcing.season_match", False,
+                f"SeasonalFilter unavailable: {exc}",
+            )
+        try:
+            sf = SeasonalFilter(season=season or get_current_season())
+            verdict = sf.evaluate("", text)
+        except Exception as exc:  # noqa: BLE001
+            return RuleResult(
+                "sourcing.season_match", False,
+                f"seasonal evaluate failed: {exc}",
+            )
+        if verdict.effective_polarity == "Exclude":
+            ex_keywords = [t.keyword for t in verdict.exclude_tags][:3]
+            return RuleResult(
+                "sourcing.season_match", True,
+                f"out-of-season ({verdict.season}): matched {ex_keywords}",
+                {"season": verdict.season,
+                 "exclude": ex_keywords,
+                 "include": [t.keyword for t in verdict.include_tags][:3]},
+            )
+        return RuleResult(
+            "sourcing.season_match", False,
+            (f"in-season ({verdict.season})" if verdict.is_in_season
+             else f"no seasonal signal ({verdict.season})"),
+            {"season": verdict.season,
+             "include": [t.keyword for t in verdict.include_tags][:3]},
+        )
 
     @staticmethod
     def ably_search_window(env_overrides: Optional[Dict[str, int]] = None
