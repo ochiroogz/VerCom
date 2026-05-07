@@ -94,18 +94,40 @@ class AblyProduct:
     buying_now: Optional[int] = None
     review_count: Optional[int] = None
     view_count: Optional[int] = None
+    sell_count: Optional[int] = None
+    market_favorites: Optional[int] = None
+    market_satisfaction: Optional[float] = None
+    market_sno: Optional[int] = None
 
     raw: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
 class AblyDetailMetrics:
-    """Detail page-аас унших нэмэлт metric-үүд (fetch_detail-ийн return type)."""
+    """Detail page-аас унших нэмэлт metric-үүд (fetch_detail-ийн return type).
 
-    likes: Optional[int] = None          # 찜 (heart)
-    buying_now: Optional[int] = None     # 구매중
-    review_count: Optional[int] = None   # 리뷰
-    view_count: Optional[int] = None     # Reserved (Ably-д ихэвчлэн алга)
+    2026-05+ pivot: Ably API нь `/api/v3/goods/{sno}/detail/` endpoint-д бүх
+    тоог structured JSON-аар буцаадаг. Field map:
+
+        goods.score.likes_count         → likes              (찜)
+        goods.score.sell_count          → sell_count         (нийт борлуулалт)
+        goods.score.total_review_count  → review_count       (리뷰)
+        goods.market.score.favorites_count       → market_favorites
+        goods.market.purchasing_satisfaction_ratio → market_satisfaction (%)
+        goods.market.sno                → market_sno
+
+    `buying_now` (구매중 N명) нь зөвхөн live event бараанд гардаг тул
+    detail body-д ихэвчлэн алга. HTML regex fallback хэвээр.
+    """
+
+    likes: Optional[int] = None              # 찜 (бараан дээрх like)
+    buying_now: Optional[int] = None         # 구매중 (live counter, optional)
+    review_count: Optional[int] = None       # 리뷰
+    view_count: Optional[int] = None         # Reserved
+    sell_count: Optional[int] = None         # Нийт борлуулалт
+    market_favorites: Optional[int] = None   # Зарагчийн follower тоо
+    market_satisfaction: Optional[float] = None  # %, e.g. 96.87
+    market_sno: Optional[int] = None
     raw: dict[str, Any] = field(default_factory=dict)
 
     def as_dict(self) -> dict[str, Any]:
@@ -331,6 +353,45 @@ class AblyScraper:
         )
         return products
 
+    # Component item_list type substrings that hold product cards (2026-05+ API).
+    # `comp["type"]` нь dict болсон тул `type["item_list"]` доторх тэмдэг, эсвэл
+    # legacy string `"GOODS_CARD"`-ыг хоёр хэлбэрээр хүлээн авна.
+    _GOODS_LIST_MARKERS: tuple[str, ...] = (
+        "GOODS_LIST",     # THREE_COL_GOODS_LIST, TWO_COL_GOODS_LIST, ...
+        "GOODS_CARD",     # legacy
+        "PRODUCT_LIST",
+    )
+
+    @classmethod
+    def _is_goods_component(cls, comp: dict[str, Any]) -> bool:
+        ctype = comp.get("type")
+        if isinstance(ctype, str):
+            return any(m in ctype for m in cls._GOODS_LIST_MARKERS)
+        if isinstance(ctype, dict):
+            list_t = ctype.get("item_list")
+            if isinstance(list_t, str):
+                return any(m in list_t for m in cls._GOODS_LIST_MARKERS)
+        return False
+
+    @staticmethod
+    def _extract_item_dict(it: Any) -> Optional[dict[str, Any]]:
+        """Шинэ ба хуучин hydration-ийг хоёуланг нь дэмжинэ.
+
+        New (2026-05+): `{"item": {...}, "logging": ..., "render": ...}`
+        Legacy:        `{"type": "GOODS_CARD", "item_entity": {"item": {...}}}`
+        """
+        if not isinstance(it, dict):
+            return None
+        item = it.get("item")
+        if isinstance(item, dict):
+            return item
+        item_entity = it.get("item_entity")
+        if isinstance(item_entity, dict):
+            inner = item_entity.get("item")
+            if isinstance(inner, dict):
+                return inner
+        return None
+
     def _parse_captured_screens(
         self,
         *,
@@ -348,24 +409,25 @@ class AblyScraper:
             except json.JSONDecodeError:
                 continue
             for comp in payload.get("components", []) or []:
+                if not isinstance(comp, dict) or not self._is_goods_component(comp):
+                    continue
                 entity = comp.get("entity") or {}
                 item_list = entity.get("item_list") or []
                 if not isinstance(item_list, list):
                     continue
                 for it in item_list:
-                    if not isinstance(it, dict):
-                        continue
-                    if it.get("type") != "GOODS_CARD":
-                        continue
-                    item_entity = it.get("item_entity") or {}
-                    item = item_entity.get("item")
-                    if not isinstance(item, dict):
+                    item = self._extract_item_dict(it)
+                    if item is None:
                         continue
                     sno = item.get("sno")
                     if not isinstance(sno, int) or sno in seen_snos:
                         continue
                     seen_snos.add(sno)
                     rank += 1
+                    # New API uses singular `like` (int); legacy `like_count`.
+                    likes = item.get("like")
+                    if not isinstance(likes, int):
+                        likes = item.get("like_count")
                     product = AblyProduct(
                         url=f"https://m.a-bly.com/goods/{sno}/",
                         title=item.get("name") or "",
@@ -382,6 +444,7 @@ class AblyScraper:
                         market_sno=item.get("market_sno"),
                         delivery_type=item.get("delivery_type"),
                         is_new=item.get("is_new"),
+                        likes=likes if isinstance(likes, int) else None,
                         raw={"screen_url": cap["url"]},
                     )
                     products.append(product)
@@ -577,32 +640,69 @@ class AblyScraper:
             )
 
     # ------------------------------------------------------------------ #
-    # Detail page enrichment (like + 구매중 + review)
+    # Detail page enrichment (like + 구매중 + review + market signals)
     # ------------------------------------------------------------------ #
-    # Compiled regex patterns for DOM-text fallback. Order matters — most
-    # specific first. The Korean labels are searched alongside numeric values
-    # appearing nearby (within ~30 chars).
+    # API endpoint that carries structured product score (2026-05+):
+    #   GET https://api.a-bly.com/api/v3/goods/{sno}/detail/?channel=0
+    _DETAIL_API_RE = re.compile(r"/api/v3/goods/(\d+)/detail/")
+    _SNO_FROM_URL_RE = re.compile(r"/goods/(\d+)")
+
+    # HTML-fallback regex patterns. Korean compact notation (`1.3만`) is parsed
+    # via _parse_korean_number(). Used ТОЛЬКО when API JSON missing.
     _DETAIL_PATTERNS: dict[str, list[re.Pattern[str]]] = {
         "likes": [
-            re.compile(r"찜[^\d]{0,8}(\d[\d,]*)"),
-            re.compile(r'"like_count"\s*:\s*(\d+)'),
-            re.compile(r'"likes?"\s*:\s*(\d+)'),
+            re.compile(r"찜[^\d]{0,12}(\d+(?:\.\d+)?[만천억]?(?:[\d,]*))"),
+            re.compile(r'"likes_count"\s*:\s*(\d+)'),
         ],
         "buying_now": [
-            re.compile(r"구매중[^\d]{0,8}(\d[\d,]*)"),
-            re.compile(r'"buying_now"\s*:\s*(\d+)'),
-            re.compile(r'"current_buy(?:ing)?(?:_count)?"\s*:\s*(\d+)'),
+            re.compile(r"구매중[^\d]{0,12}(\d+(?:\.\d+)?[만천억]?(?:[\d,]*))"),
+            re.compile(r"지금[^\d]{0,12}(\d+(?:\.\d+)?[만천억]?(?:[\d,]*))[^\d]{0,4}명"),
+            re.compile(r'"buying_count"\s*:\s*(\d+)'),
         ],
         "review_count": [
-            re.compile(r"리뷰[^\d]{0,8}(\d[\d,]*)"),
-            re.compile(r'"review_count"\s*:\s*(\d+)'),
-            re.compile(r'"reviews?"\s*:\s*(\d+)'),
+            re.compile(r"리뷰[^\d]{0,12}(\d+(?:\.\d+)?[만천억]?(?:[\d,]*))"),
+            re.compile(r'"total_review_count"\s*:\s*(\d+)'),
         ],
         "view_count": [
-            re.compile(r"조회[^\d]{0,8}(\d[\d,]*)"),
-            re.compile(r'"view_count"\s*:\s*(\d+)'),
+            re.compile(r"조회[^\d]{0,12}(\d+(?:\.\d+)?[만천억]?(?:[\d,]*))"),
         ],
     }
+
+    @staticmethod
+    def _parse_korean_number(s: str) -> Optional[int]:
+        """`1.3만` → 13000, `2천` → 2000, `12,345` → 12345."""
+        if not s:
+            return None
+        s = s.strip()
+        multiplier = 1
+        suffix = ""
+        for c in s[-1:]:
+            if c in ("만", "천", "억"):
+                suffix = c
+                s = s[:-1]
+                break
+        if suffix == "만":
+            multiplier = 10_000
+        elif suffix == "천":
+            multiplier = 1_000
+        elif suffix == "억":
+            multiplier = 100_000_000
+        s = s.replace(",", "").strip()
+        if not s:
+            return None
+        try:
+            n = float(s)
+            return int(round(n * multiplier))
+        except ValueError:
+            return None
+
+    @classmethod
+    def _sno_from_url(cls, url: str) -> Optional[int]:
+        m = cls._SNO_FROM_URL_RE.search(url or "")
+        try:
+            return int(m.group(1)) if m else None
+        except (ValueError, AttributeError):
+            return None
 
     @retry(
         retry=retry_if_exception_type((TimeoutError, RuntimeError)),
@@ -615,14 +715,18 @@ class AblyScraper:
         product_url: str,
         *,
         go_back_after: bool = True,
+        wait_seconds: float = 6.0,
     ) -> AblyDetailMetrics:
-        """Detail page-руу очиж like + 구매중 + review-г татна.
+        """Detail page-руу очиж бараа + market metric-уудыг татна.
 
-        Strategy:
+        Pipeline:
             1) `page.goto(product_url)` (back-navigation хадгалагдана)
-            2) API response capture (`/api/v2/items/...` гэх мэт)
-            3) `page.content()`-аас regex fallback
-            4) `page.go_back()` — search үр дүн дээрээ буцна
+            2) Бүх API response capture
+            3) `wait_seconds` хүлээх (default 6 сек) — counter render-д цаг
+            4) `wait_for_load_state("networkidle")` нэмэлт buffer
+            5) `/api/v3/goods/{sno}/detail/` JSON-аас structured field гаргах
+            6) HTML regex fallback (Korean compact notation парсер-тэй)
+            7) `page.go_back()` (хүсвэл)
 
         Returns:
             AblyDetailMetrics — олдоогүй field бол None.
@@ -632,20 +736,34 @@ class AblyScraper:
         page = self._page
         assert page is not None
 
-        captured: list[str] = []
+        target_sno = self._sno_from_url(product_url)
+        captured_bodies: list[str] = []
+        captured_detail_jsons: list[dict[str, Any]] = []
 
         def _on_response(resp):
             try:
-                # Likely detail-API endpoints
                 u = resp.url
-                if not any(seg in u for seg in ("/items/", "/goods/", "/api/v2/")):
+                if not any(seg in u for seg in ("/items/", "/goods/", "/api/")):
                     return
                 if resp.status != 200:
                     return
                 body = resp.body()
                 if not body:
                     return
-                captured.append(body.decode("utf-8", errors="replace"))
+                text = body.decode("utf-8", errors="replace")
+                captured_bodies.append(text)
+                # Strict match: only this product's detail endpoint
+                m = self._DETAIL_API_RE.search(u)
+                if m:
+                    try:
+                        captured_sno = int(m.group(1))
+                    except ValueError:
+                        captured_sno = None
+                    if target_sno is None or captured_sno == target_sno:
+                        try:
+                            captured_detail_jsons.append(json.loads(text))
+                        except json.JSONDecodeError:
+                            pass
             except Exception as exc:  # noqa: BLE001
                 logger.debug("detail response capture skipped: {}", exc)
 
@@ -656,8 +774,10 @@ class AblyScraper:
             except Exception as exc:
                 raise RuntimeError(f"detail нээгдсэнгүй: {exc}") from exc
 
-            # Allow async chunks to load
-            time.sleep(random_human_delay_ms(1500, 2500) / 1000)
+            # Counter-уудыг render хийхийг хүлээх
+            time.sleep(wait_seconds)
+            with suppress(Exception):
+                page.wait_for_load_state("networkidle", timeout=4_000)
 
             try:
                 html = page.content()
@@ -672,34 +792,70 @@ class AblyScraper:
                     page.go_back(wait_until="domcontentloaded", timeout=15_000)
                     time.sleep(0.6)
 
-        metrics = self._parse_detail_metrics(html, captured)
+        metrics = self._parse_detail_metrics(
+            html, captured_bodies, captured_detail_jsons
+        )
         logger.debug(
-            "detail metrics: like={} buying={} review={} view={}",
-            metrics.likes, metrics.buying_now, metrics.review_count, metrics.view_count,
+            "detail metrics: like={} buying={} review={} sell={} mkt_fav={} mkt_sat={}",
+            metrics.likes, metrics.buying_now, metrics.review_count,
+            metrics.sell_count, metrics.market_favorites, metrics.market_satisfaction,
         )
         return metrics
 
     @classmethod
     def _parse_detail_metrics(
-        cls, html: str, api_bodies: list[str]
+        cls,
+        html: str,
+        api_bodies: list[str],
+        detail_jsons: Optional[list[dict[str, Any]]] = None,
     ) -> AblyDetailMetrics:
-        """Extract numeric metrics from HTML + captured API JSON bodies."""
-        haystacks = [s for s in (html, *api_bodies) if s]
+        """Extract metrics. Priority: structured detail JSON > regex on
+        HTML / generic API bodies."""
         out = AblyDetailMetrics()
+
+        # ---- 1) Structured priority parser (бараг бүх field-ийг нэг л
+        #     дуудсаар олно). Хамгийн сүүлийн dict хамгийн фрэш гэж үзнэ. ----
+        for body in (detail_jsons or [])[::-1]:
+            goods = body.get("goods") if isinstance(body, dict) else None
+            if not isinstance(goods, dict):
+                continue
+            score = goods.get("score") or {}
+            market = goods.get("market") or {}
+            mkt_score = (market.get("score") or {}) if isinstance(market, dict) else {}
+
+            if isinstance(score.get("likes_count"), (int, float)):
+                out.likes = int(score["likes_count"])
+            if isinstance(score.get("sell_count"), (int, float)):
+                out.sell_count = int(score["sell_count"])
+            if isinstance(score.get("total_review_count"), (int, float)):
+                out.review_count = int(score["total_review_count"])
+            if isinstance(mkt_score.get("favorites_count"), (int, float)):
+                out.market_favorites = int(mkt_score["favorites_count"])
+            if isinstance(market.get("purchasing_satisfaction_ratio"), (int, float)):
+                out.market_satisfaction = float(market["purchasing_satisfaction_ratio"])
+            if isinstance(market.get("sno"), int):
+                out.market_sno = market["sno"]
+            out.raw["detail_endpoint"] = "/api/v3/goods/{sno}/detail/"
+            break
+
+        # ---- 2) HTML / generic JSON regex fallback — талбарыг л
+        #     ОДОО ХҮРТЭЛ олдоогүй бол шинэчилнэ. ----
+        haystacks = [s for s in (html, *api_bodies) if s]
         for field_name, patterns in cls._DETAIL_PATTERNS.items():
+            if getattr(out, field_name, None) is not None:
+                continue
             for hay in haystacks:
                 value: Optional[int] = None
                 for pat in patterns:
                     m = pat.search(hay)
                     if m:
-                        try:
-                            value = int(m.group(1).replace(",", ""))
+                        value = cls._parse_korean_number(m.group(1))
+                        if value is not None:
                             break
-                        except (ValueError, IndexError):
-                            continue
                 if value is not None:
                     setattr(out, field_name, value)
                     break
+
         return out
 
     # ------------------------------------------------------------------ #

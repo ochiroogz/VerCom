@@ -1,0 +1,41 @@
+﻿# =====================================================
+# Cursor / agent context exclusions — Phase 1 dev mode
+# Зорилго: token-зардлыг бууруулах, агент-д зөвхөн идэвхтэй кодыг харуулах
+# =====================================================
+
+# --- Том бизнес контент (PDF, transcript, dump) ---
+docs/business-doc/
+docs/course-transcripts/
+docs/dev-notes/*.json
+docs/dev-notes/keyword-candidates-*.md
+docs/dev-notes/naver/
+docs/roadmap-archive.md
+
+# --- Runtime / cache / artifacts ---
+logs/
+browser_data/
+data/
+venv/
+venv-*/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+**/__pycache__/
+*.pyc
+
+# --- Том single-file артефакт ---
+DATABASE_SCHEMA.sql
+preview_*.html
+*.log
+*.sqlite
+*.db
+
+# --- Sandbox / scratch ---
+scratch/
+
+# --- Phase 1-д идэвхгүй болсон Phase 2+ docs (slim mode) ---
+docs/archive/
+
+# --- Test collection Phase 1 dev-д унтраатай ---
+tests/
+tests.disabled/

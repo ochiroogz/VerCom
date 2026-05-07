@@ -123,6 +123,11 @@ class KeywordSearchResultInput:
     buying_now: Optional[int] = None
     review_count: Optional[int] = None
     view_count: Optional[int] = None
+    sell_count: Optional[int] = None
+    market_favorites: Optional[int] = None
+    market_satisfaction: Optional[float] = None
+    market_sno: Optional[int] = None
+    market_name: Optional[str] = None
     raw_signals: Optional[str] = None     # JSON string
 
 
@@ -694,32 +699,80 @@ class DBManager:
     def insert_keyword_results_batch(
         self, results: Sequence[KeywordSearchResultInput]
     ) -> int:
-        """Top-N барааг batch insert хийнэ. Нэгэн scan-д нэг л дуудна."""
+        """Top-N барааг batch insert хийнэ. Нэгэн scan-д нэг л дуудна.
+
+        Хоёр газар бичигдэнэ:
+          1) `KeywordSearchResults`     — scan-аар бүрэн snapshot
+          2) `ProductMetricsHistory`    — time-series для trend (per product)
+        """
         if not results:
             return 0
-        sql = """
+        sql_ksr = """
             INSERT INTO KeywordSearchResults
                 (KeywordID, BrandID, Platform, Rank,
                  SearchRankOriginal, SearchRankInWindow,
                  ProductURL, ProductSno, ProductName, Price, DiscountRate,
                  Likes, BuyingNow, ReviewCount, ViewCount,
+                 SellCount, MarketFavoritesCount, MarketSatisfactionRatio,
+                 MarketSno, MarketName,
                  Score, RawSignals)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
         """
-        params = [
+        params_ksr = [
             (
                 r.keyword_id, r.brand_id, r.platform, r.rank,
                 r.search_rank_original, r.search_rank_in_window,
                 r.product_url, r.product_sno, r.product_name, r.price, r.discount_rate,
                 r.likes, r.buying_now, r.review_count, r.view_count,
+                r.sell_count, r.market_favorites, r.market_satisfaction,
+                r.market_sno, r.market_name,
                 r.score, r.raw_signals,
             )
             for r in results
         ]
         with self.cursor() as cur:
             cur.fast_executemany = True
-            cur.executemany(sql, params)
+            cur.executemany(sql_ksr, params_ksr)
+
+        # Time-series mirror — only rows with a valid product_sno
+        try:
+            self._insert_product_metrics_history(results)
+        except Exception:  # noqa: BLE001 — history is best-effort
+            logger.exception("ProductMetricsHistory write failed (non-fatal).")
         return len(results)
+
+    def _insert_product_metrics_history(
+        self, results: Sequence[KeywordSearchResultInput]
+    ) -> None:
+        rows = [
+            (
+                r.product_sno, r.platform, r.brand_id,
+                r.product_url, r.product_name, r.market_sno, r.market_name,
+                r.search_rank_original, r.rank,
+                r.price, r.discount_rate,
+                r.likes, r.buying_now, r.review_count, r.view_count,
+                r.sell_count, r.market_favorites, r.market_satisfaction,
+                r.score, "ably_keyword_scout",
+            )
+            for r in results
+            if r.product_sno is not None
+        ]
+        if not rows:
+            return
+        sql = """
+            INSERT INTO ProductMetricsHistory
+                (ProductSno, Platform, BrandID,
+                 ProductURL, ProductName, MarketSno, MarketName,
+                 SearchRankOriginal, RankInScout,
+                 Price, DiscountRate,
+                 Likes, BuyingNow, ReviewCount, ViewCount,
+                 SellCount, MarketFavoritesCount, MarketSatisfactionRatio,
+                 Score, Source)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+        """
+        with self.cursor() as cur:
+            cur.fast_executemany = True
+            cur.executemany(sql, rows)
 
     def latest_keyword_results(
         self, keyword_id: int, *, top_n: int = 20

@@ -27,6 +27,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import sys
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Optional, Sequence
@@ -110,12 +111,16 @@ class ScoutResult:
 class AblyKeywordScout:
     """Keyword search → window → filter → enrich → score → top-N persist."""
 
-    # Score weights (sum ≈ 1.0). View нь Ably-д алга тул жинг redistribute.
+    # Score weights (sum = 1.0). 2026-05+: 구매중 нь зөвхөн live event
+    # бараанд ирдэг тул жижигрүүлж, sell_count + review хоёрыг бодит борлуулалтын
+    # signal болгон үндсэн жинг тэдэнд хуваарилав.
     WEIGHTS = {
-        "like":         0.40,
-        "buying_now":   0.30,
-        "rank_inverse": 0.20,
-        "discount":     0.10,
+        "like":         0.30,   # 찜 — long-tail interest
+        "sell_count":   0.30,   # Нийт борлуулалт — хамгийн чухал бизнес signal
+        "review":       0.10,   # Review count — нийгмийн нотолгоо
+        "buying_now":   0.10,   # Live counter — bonus, ихэвчлэн алга
+        "rank_inverse": 0.15,   # Search popularity rank
+        "discount":     0.05,   # Discount tilt — слабый signal
     }
 
     def __init__(
@@ -310,18 +315,25 @@ class AblyKeywordScout:
         except Exception as exc:  # noqa: BLE001
             logger.warning("[unlock] initial goto алдаа: {}", exc)
 
-        print("\n" + "=" * 60)
-        print(" CLOUDFLARE UNLOCK")
-        print("=" * 60)
-        print("Browser-т:")
-        print("  1) Cloudflare 'I am human' гарвал товчийг дар")
-        print("  2) Хайлтын үр дүн (барааны мөр) бүрэн ачаалагдтал хүлээ")
-        print("  3) Энд буцаж Enter дарна уу — scout эхлэнэ")
-        print("=" * 60)
+        # ASCII-only, чтобы избежать UnicodeEncodeError на cp949 / korean console
+        sep = "=" * 60
+        msg = (
+            f"\n{sep}\n CLOUDFLARE UNLOCK\n{sep}\n"
+            "In the browser window:\n"
+            "  1) Click 'I am human' if Cloudflare challenge appears\n"
+            "  2) Wait until search result grid (product cards) is fully loaded\n"
+            "  3) Return here and press Enter -> scout will continue\n"
+            f"{sep}\n"
+        )
         try:
-            input("\n>>> Enter: ")
+            sys.stdout.write(msg)
+            sys.stdout.flush()
+        except Exception:  # noqa: BLE001
+            logger.info("[unlock] CLOUDFLARE UNLOCK prompt (stdout write failed)")
+        try:
+            input("\n>>> Press Enter to continue: ")
         except EOFError:
-            logger.warning("[unlock] EOF — interactive prompt не хүлээж чадсан")
+            logger.warning("[unlock] EOF - interactive prompt could not wait")
 
     # ------------------------------------------------------------------ #
     # Stage helpers
@@ -344,10 +356,22 @@ class AblyKeywordScout:
             try:
                 metrics: AblyDetailMetrics = self._scraper.fetch_detail(item.url)
                 if metrics is not None:
-                    item.likes = metrics.likes
-                    item.buying_now = metrics.buying_now
-                    item.review_count = metrics.review_count
-                    item.view_count = metrics.view_count
+                    if metrics.likes is not None:
+                        item.likes = metrics.likes
+                    if metrics.buying_now is not None:
+                        item.buying_now = metrics.buying_now
+                    if metrics.review_count is not None:
+                        item.review_count = metrics.review_count
+                    if metrics.view_count is not None:
+                        item.view_count = metrics.view_count
+                    if metrics.sell_count is not None:
+                        item.sell_count = metrics.sell_count
+                    if metrics.market_favorites is not None:
+                        item.market_favorites = metrics.market_favorites
+                    if metrics.market_satisfaction is not None:
+                        item.market_satisfaction = metrics.market_satisfaction
+                    if metrics.market_sno is not None:
+                        item.market_sno = metrics.market_sno
             except Exception as exc:  # noqa: BLE001
                 logger.warning("[{}] detail {}/{} failed: {}", term, n, len(sampled), exc)
             out.append((idx, item))
@@ -360,19 +384,26 @@ class AblyKeywordScout:
     ) -> tuple[float, dict[str, float]]:
         likes = item.likes or 0
         buying = item.buying_now or 0
+        sell_count = item.sell_count or 0
+        review = item.review_count or 0
         discount = item.discount_rate or 0
 
+        # log10(1+x) — diminishing returns, тэгэхэд 0 утга normalize
         like_c = math.log10(1 + likes)
         buy_c = math.log10(1 + buying)
-        rank_c = 1.0 - (idx_in_window / window_size)         # 0..1, эхэнд = өндөр
-        disc_c = max(0.0, min(1.0, discount / 100.0))         # clamp 0..1
+        sell_c = math.log10(1 + sell_count)
+        review_c = math.log10(1 + review)
+        rank_c = 1.0 - (idx_in_window / window_size)
+        disc_c = max(0.0, min(1.0, discount / 100.0))
 
         w = self.WEIGHTS
         breakdown = {
-            "like":         w["like"] * like_c,
-            "buying_now":   w["buying_now"] * buy_c,
+            "like":         w["like"]         * like_c,
+            "sell_count":   w["sell_count"]   * sell_c,
+            "review":       w["review"]       * review_c,
+            "buying_now":   w["buying_now"]   * buy_c,
             "rank_inverse": w["rank_inverse"] * rank_c,
-            "discount":     w["discount"] * disc_c,
+            "discount":     w["discount"]     * disc_c,
         }
         score = sum(breakdown.values())
         return score, breakdown
@@ -392,6 +423,11 @@ class AblyKeywordScout:
                 "buying_now": item.buying_now,
                 "review_count": item.review_count,
                 "view_count": item.view_count,
+                "sell_count": item.sell_count,
+                "market_favorites": item.market_favorites,
+                "market_satisfaction": item.market_satisfaction,
+                "market_sno": item.market_sno,
+                "market_name": item.market_name,
                 "score_breakdown": breakdown,
                 "weights": self.WEIGHTS,
             }
@@ -411,6 +447,11 @@ class AblyKeywordScout:
                 buying_now=item.buying_now,
                 review_count=item.review_count,
                 view_count=item.view_count,
+                sell_count=item.sell_count,
+                market_favorites=item.market_favorites,
+                market_satisfaction=item.market_satisfaction,
+                market_sno=item.market_sno,
+                market_name=item.market_name,
                 score=score,
                 raw_signals=json.dumps(raw, ensure_ascii=False),
             ))
